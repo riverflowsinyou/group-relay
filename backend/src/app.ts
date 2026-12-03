@@ -439,9 +439,10 @@ export async function createBackendRuntime(
   const start = async (port = config.port): Promise<number> => {
     accountService.start();
     await messageService.start();
-    sseConsumer.start();
     await sequenceService.start();
     await agentRunner.start();
+    sseConsumer.start();
+    await groupService.start();
 
     return new Promise((resolve) => {
       server.listen(port, '127.0.0.1', () => {

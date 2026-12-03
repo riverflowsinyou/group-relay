@@ -152,6 +152,10 @@ test.describe('Group Relay Console E2E (C3)', () => {
     await page.getByRole('link', { name: '定时序列' }).click();
     await expect(page).toHaveURL(/\/sequences/);
 
+    // Explicitly select the seeded demo sequence by label so prior runs don't affect selection
+    const seqSelect = page.locator('select').nth(1);
+    await seqSelect.selectOption({ label: '活动开场通知序列 (2 步)' });
+
     // 1. Trigger preflight with missing vars -> shows UNRESOLVED_PLACEHOLDER with stepIndex & key
     await page.getByTestId('sequence-preflight-btn').click();
     await expect(page.getByTestId('preflight-error')).toContainText('UNRESOLVED_PLACEHOLDER');

@@ -275,4 +275,61 @@ describe('Restart Recovery & Unreachable Group Tests', () => {
     const groupAfter = (await apiFetch(`/api/groups/${groupId}`, { token })).json;
     expect(groupAfter.status).toBe('unreachable');
   });
+
+  it('A3 + A2: resumes interrupted create_group job across restart & handles out-of-order SSE events', async () => {
+    const login = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'admin' }),
+    });
+    const token = login.json.accessToken as string;
+
+    for (const acc of ['acc-1', 'acc-2', 'acc-3']) {
+      await apiFetch(`/api/accounts/${acc}/connect`, { method: 'POST', token });
+    }
+
+    // Slow down invite readyAfterMs & enable outOfOrderEvents on gateway
+    await fetch(`${gatewayUrl}/admin/faults`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inviteReadyAfterMs: 1200,
+        outOfOrderEvents: true,
+      }),
+    });
+
+    const createRes = await apiFetch('/api/groups', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ creatorAccountId: 'acc-1', memberAccountIds: ['acc-2', 'acc-3'] }),
+    });
+    const jobId = createRes.json.jobId as string;
+
+    // Wait until group_id is created in DB, then STOP backend mid-job!
+    await waitFor(async () => {
+      const j = (await apiFetch(`/api/jobs/${jobId}`, { token })).json;
+      return j.groupId ? j : null;
+    });
+    await runtime.stop();
+
+    // Restart backend -> create_group job must resume from existing groupId and finish cleanly!
+    await fetch(`${gatewayUrl}/admin/faults`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ inviteReadyAfterMs: 0 }),
+    });
+    await startFreshBackend();
+
+    const finishedJob = await waitFor(async () => {
+      const j = (await apiFetch(`/api/jobs/${jobId}`, { token })).json;
+      return j.status !== 'running' ? j : null;
+    }, 10000);
+
+    expect(finishedJob.status).toBe('finished');
+    expect(finishedJob.errors).toEqual([]);
+
+    const group = (await apiFetch(`/api/groups/${finishedJob.groupId}`, { token })).json;
+    expect(group.members.find((m: any) => m.accountId === 'acc-1')?.role).toBe('creator');
+    expect(group.members.find((m: any) => m.accountId === 'acc-2')?.role).toBe('admin');
+    expect(group.members.find((m: any) => m.accountId === 'acc-3')?.role).toBe('member');
+  });
 });

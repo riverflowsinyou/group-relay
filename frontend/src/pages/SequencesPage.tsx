@@ -44,6 +44,18 @@ export const SequencesPage: React.FC = () => {
   } | null>(null);
   const [runs, setRuns] = useState<SequenceRunItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newSeqName, setNewSeqName] = useState('');
+  const [newSeqStepsJson, setNewSeqStepsJson] = useState(
+    JSON.stringify(
+      [
+        { index: 1, accountRole: 'admin', text: '{event} 将于 {time} 开始', delaySeconds: 3 },
+        { index: 2, accountRole: 'member', text: '资料已上传至 {location}', delaySeconds: 3 },
+      ],
+      null,
+      2
+    )
+  );
 
   const loadBase = useCallback(async () => {
     try {
@@ -160,7 +172,58 @@ export const SequencesPage: React.FC = () => {
       )}
 
       <div className="card">
-        <h2>定时序列运行</h2>
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+          <h2 style={{ margin: 0 }}>定时序列运行</h2>
+          {isAdmin && (
+            <button onClick={() => setShowCreateForm((v) => !v)}>
+              {showCreateForm ? '收起新建模板' : '+ 新建序列模板'}
+            </button>
+          )}
+        </div>
+
+        {isAdmin && showCreateForm && (
+          <div className="card" style={{ background: '#f8fafc', marginBottom: 14 }}>
+            <h4>新建序列模板 (POST /api/sequences)</h4>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <input
+                value={newSeqName}
+                onChange={(e) => setNewSeqName(e.target.value)}
+                placeholder="序列名称（例如：周会通知序列）"
+              />
+              <textarea
+                rows={6}
+                className="mono"
+                value={newSeqStepsJson}
+                onChange={(e) => setNewSeqStepsJson(e.target.value)}
+              />
+              <div>
+                <button
+                  className="primary"
+                  onClick={async () => {
+                    setError(null);
+                    try {
+                      const parsedSteps = JSON.parse(newSeqStepsJson);
+                      const created = await api.createSequence(newSeqName, parsedSteps);
+                      setShowCreateForm(false);
+                      setNewSeqName('');
+                      await loadBase();
+                      setSelectedSeqId(created.id);
+                    } catch (err) {
+                      setError(
+                        err instanceof ApiClientError
+                          ? `${err.code}: ${err.message}`
+                          : '步骤 JSON 格式错误或创建失败'
+                      );
+                    }
+                  }}
+                >
+                  保存序列模板
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="row" style={{ marginBottom: 14 }}>
           <label>
             目标群组：

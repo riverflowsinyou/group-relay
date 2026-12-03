@@ -148,16 +148,19 @@ export class SequenceService {
   }
 
   public async start(): Promise<void> {
-    // B1 restart rescheduling rule:
-    // Only reschedule the earliest overdue pending step (without client_msg_id) to NOW() + delaySeconds;
-    // keep subsequent pending steps unscheduled (NULL) so they schedule relative to previous step's sentAt.
-    await this.rescheduleOverdueOnStartup();
-
     this.unsubMsgStatus = this.messageService.onMessageStatusChange((evt) => {
       void this.handleMessageStatusChange(evt).catch((err) => {
         console.error('[sequenceService] handleMessageStatusChange error:', err);
       });
     });
+
+    // Reconcile any in-flight steps whose outbound message already settled before a crash
+    await this.reconcileInFlightStepsOnStartup();
+
+    // B1 restart rescheduling rule:
+    // Only reschedule the earliest overdue pending step (without client_msg_id) to NOW() + delaySeconds;
+    // keep subsequent pending steps unscheduled (NULL) so they schedule relative to previous step's sentAt.
+    await this.rescheduleOverdueOnStartup();
 
     this.tickTimer = setInterval(() => {
       void this.tick();
@@ -172,6 +175,37 @@ export class SequenceService {
     if (this.unsubMsgStatus) {
       this.unsubMsgStatus();
       this.unsubMsgStatus = null;
+    }
+  }
+
+  private async reconcileInFlightStepsOnStartup(): Promise<void> {
+    const inFlight = await this.pool.query<{
+      client_msg_id: string;
+      group_id: string;
+      delivery_status: 'queued' | 'accepted' | 'sent' | 'failed' | 'unknown' | 'cancelled';
+      msg_id: string | null;
+      sent_at: Date;
+      fail_code: string | null;
+    }>(
+      `SELECT s.client_msg_id, r.group_id, m.delivery_status, m.msg_id, m.sent_at, m.fail_code
+       FROM sequence_run_steps s
+       JOIN sequence_runs r ON r.id = s.run_id
+       JOIN messages m ON m.client_msg_id = s.client_msg_id
+       WHERE r.status = 'running'
+         AND s.status IN ('pending', 'accepted')
+         AND s.client_msg_id IS NOT NULL`
+    );
+    for (const row of inFlight.rows) {
+      if (row.delivery_status === 'sent' || row.delivery_status === 'accepted' || row.delivery_status === 'failed') {
+        await this.handleMessageStatusChange({
+          clientMsgId: row.client_msg_id,
+          groupId: row.group_id,
+          deliveryStatus: row.delivery_status,
+          msgId: row.msg_id,
+          sentAt: row.sent_at.toISOString(),
+          failCode: row.fail_code,
+        });
+      }
     }
   }
 

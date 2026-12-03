@@ -41,6 +41,51 @@ export class GroupService {
     private readonly sseConsumer: GatewaySseConsumer
   ) {}
 
+  /**
+   * Resume any running create_group or leave_all jobs interrupted by a process restart.
+   */
+  public async start(): Promise<void> {
+    const runningJobs = await this.pool.query<{
+      id: string;
+      type: 'create_group' | 'leave_all';
+      group_id: string | null;
+      payload: Record<string, unknown>;
+    }>("SELECT id, type, group_id, payload FROM jobs WHERE status = 'running' ORDER BY created_at ASC");
+
+    for (const job of runningJobs.rows) {
+      if (job.type === 'create_group') {
+        const creatorAccountId = String(job.payload?.creatorAccountId || '');
+        const memberAccountIds = Array.isArray(job.payload?.memberAccountIds)
+          ? (job.payload.memberAccountIds as string[])
+          : [];
+        if (!creatorAccountId || memberAccountIds.length === 0) {
+          await this.finishJob(job.id, job.group_id, [{ step: 'create', code: 'INVALID_JOB_PAYLOAD' }]);
+          continue;
+        }
+        const allIds = [creatorAccountId, ...memberAccountIds];
+        const accRes = await this.pool.query<{ id: string; platform_user_id: string | null }>(
+          'SELECT id, platform_user_id FROM accounts WHERE id = ANY($1::text[])',
+          [allIds]
+        );
+        const pMap = new Map<string, string>();
+        for (const r of accRes.rows) {
+          if (r.platform_user_id) pMap.set(r.id, r.platform_user_id);
+        }
+        void this.executeCreateGroupJob(job.id, creatorAccountId, memberAccountIds, pMap, job.group_id);
+      } else if (job.type === 'leave_all' && job.group_id) {
+        const gRes = await this.pool.query<{ id: string; gateway_group_id: string }>(
+          'SELECT id, gateway_group_id FROM groups WHERE id = $1',
+          [job.group_id]
+        );
+        if (gRes.rows[0]) {
+          void this.executeLeaveAllJob(job.id, gRes.rows[0].id, gRes.rows[0].gateway_group_id);
+        } else {
+          await this.finishJob(job.id, job.group_id, []);
+        }
+      }
+    }
+  }
+
   public async listGroups(): Promise<GroupDto[]> {
     const groupsRes = await this.pool.query<{
       id: string;
@@ -290,41 +335,52 @@ export class GroupService {
     jobId: string,
     creatorAccountId: string,
     memberAccountIds: string[],
-    platformUserIds: Map<string, string>
+    platformUserIds: Map<string, string>,
+    existingGroupId: string | null = null
   ): Promise<void> {
     const errors: Array<{ step: string; code: string }> = [];
-    let groupId: string | null = null;
+    let groupId: string | null = existingGroupId;
     let gatewayGroupId: string | null = null;
 
     try {
-      // 1. Create group on gateway
-      try {
-        const created = await this.gateway.createGroup(creatorAccountId);
-        gatewayGroupId = created.groupId;
-        groupId = crypto.randomUUID();
-        const creatorPlatformId = platformUserIds.get(creatorAccountId)!;
+      // 1. Create group on gateway (or reuse existing group if resuming after restart)
+      if (groupId) {
+        const gRes = await this.pool.query<{ gateway_group_id: string }>(
+          'SELECT gateway_group_id FROM groups WHERE id = $1',
+          [groupId]
+        );
+        gatewayGroupId = gRes.rows[0]?.gateway_group_id ?? null;
+      }
 
-        await withTransaction(this.pool, async (client) => {
-          await client.query(
-            `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
-             VALUES ($1, $2, 'active', $3, FALSE, FALSE)`,
-            [groupId, gatewayGroupId, creatorAccountId]
-          );
-          await client.query(
-            `INSERT INTO group_members (group_id, account_id, platform_user_id, role)
-             VALUES ($1, $2, $3, 'creator')`,
-            [groupId, creatorAccountId, creatorPlatformId]
-          );
-          await client.query('UPDATE jobs SET group_id = $2, updated_at = NOW() WHERE id = $1', [
-            jobId,
-            groupId,
-          ]);
-        });
-      } catch (err) {
-        const code = err instanceof GatewayHttpError ? err.code : 'CREATE_FAILED';
-        errors.push({ step: 'create', code });
-        await this.finishJob(jobId, groupId, errors);
-        return;
+      if (!gatewayGroupId) {
+        try {
+          const created = await this.gateway.createGroup(creatorAccountId);
+          gatewayGroupId = created.groupId;
+          groupId = crypto.randomUUID();
+          const creatorPlatformId = platformUserIds.get(creatorAccountId)!;
+
+          await withTransaction(this.pool, async (client) => {
+            await client.query(
+              `INSERT INTO groups (id, gateway_group_id, status, creator_account_id, agent_enabled, auto_kick_enabled)
+               VALUES ($1, $2, 'active', $3, FALSE, FALSE)`,
+              [groupId, gatewayGroupId, creatorAccountId]
+            );
+            await client.query(
+              `INSERT INTO group_members (group_id, account_id, platform_user_id, role)
+               VALUES ($1, $2, $3, 'creator')`,
+              [groupId, creatorAccountId, creatorPlatformId]
+            );
+            await client.query('UPDATE jobs SET group_id = $2, updated_at = NOW() WHERE id = $1', [
+              jobId,
+              groupId,
+            ]);
+          });
+        } catch (err) {
+          const code = err instanceof GatewayHttpError ? err.code : 'CREATE_FAILED';
+          errors.push({ step: 'create', code });
+          await this.finishJob(jobId, groupId, errors);
+          return;
+        }
       }
 
       // 2. Request invite link
@@ -351,7 +407,7 @@ export class GroupService {
 
         while (true) {
           // Prepare waiter BEFORE calling join so we never miss a fast member_joined SSE!
-          const joinPromise = this.waitForMemberJoined(groupId, gatewayGroupId, accId, platformUserId, 10000);
+          const joinPromise = this.waitForMemberJoined(groupId!, gatewayGroupId, accId, platformUserId, 10000);
           try {
             await this.gateway.joinGroup(gatewayGroupId, accId, inviteLink);
             // 202 accepted -> wait up to 10s for member_joined
