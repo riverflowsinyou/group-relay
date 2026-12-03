@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.env
+media/
+data/
+coverage/
+playwright-report/
+test-results/
+.idea/
+.DS_Store
+*.log

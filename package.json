@@ -1,0 +1,33 @@
+{
+  "name": "group-relay",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/shared",
+    "services/mock-gateway",
+    "services/mock-agent",
+    "services/llm-agent",
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "migrate": "npm --workspace=backend run migrate",
+    "seed": "npm --workspace=backend run seed",
+    "dev:gateway": "npm --workspace=services/mock-gateway run dev",
+    "dev:agent": "npm --workspace=services/mock-agent run dev",
+    "dev:llm-agent": "npm --workspace=services/llm-agent run dev",
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "dev": "concurrently -n gateway,agent,backend,frontend -c blue,magenta,green,cyan \"npm run dev:gateway\" \"npm run dev:agent\" \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "build": "npm --workspace=packages/shared run build && npm --workspace=services/mock-gateway run build && npm --workspace=services/mock-agent run build && npm --workspace=services/llm-agent run build && npm --workspace=backend run build && npm --workspace=frontend run build",
+    "test:backend": "npm --workspace=backend run test",
+    "test:e2e": "npm --workspace=frontend run test:e2e"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
