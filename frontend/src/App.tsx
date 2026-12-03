@@ -63,7 +63,10 @@ const AppShell: React.FC = () => {
     <>
       <header className="topbar">
         <div className="row" style={{ gap: 24 }}>
-          <strong>Group Relay Console</strong>
+          <span className="brand-mark">
+            <span className="brand-dot" />
+            Group Relay Console
+          </span>
           <nav>
             <NavLink to="/accounts">账号列表</NavLink>
             <NavLink to="/groups">群组与消息</NavLink>

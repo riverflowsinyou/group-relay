@@ -182,7 +182,7 @@ export const SequencesPage: React.FC = () => {
         </div>
 
         {isAdmin && showCreateForm && (
-          <div className="card" style={{ background: '#f8fafc', marginBottom: 14 }}>
+          <div className="sub-card" style={{ marginBottom: 14 }}>
             <h4>新建序列模板 (POST /api/sequences)</h4>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <input
@@ -401,7 +401,7 @@ export const SequencesPage: React.FC = () => {
           <p className="muted">该群暂无序列运行记录</p>
         ) : (
           runs.map((run) => (
-            <div key={run.id} className="card" style={{ background: '#f8fafc' }}>
+            <div key={run.id} className="sub-card">
               <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
                 <span className="mono">Run {run.id}</span>
                 <div className="row">
