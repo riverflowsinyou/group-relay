@@ -6,7 +6,7 @@ export interface Migration {
   sql: string;
 }
 
-export const EXPECTED_SCHEMA_VERSION = 1;
+export const EXPECTED_SCHEMA_VERSION = 2;
 
 export const MIGRATIONS: readonly Migration[] = [
   {
@@ -262,6 +262,38 @@ CREATE TABLE IF NOT EXISTS ws_events (
   payload JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+`,
+  },
+  {
+    version: 2,
+    name: '002_production_concurrency_indexes',
+    sql: `
+-- Partial indexes to avoid full table scans on hot background reconciliation & scheduling queries at scale
+CREATE INDEX IF NOT EXISTS idx_messages_unknown_reconcile
+  ON messages (unknown_since ASC)
+  WHERE delivery_status = 'unknown';
+
+CREATE INDEX IF NOT EXISTS idx_messages_media_cleanup
+  ON messages (sent_at ASC)
+  WHERE local_file_path IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_accounts_rate_limited_due
+  ON accounts (rate_limited_until ASC)
+  WHERE status = 'rate_limited' AND rate_limited_until IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sequence_steps_due
+  ON sequence_run_steps (scheduled_at ASC, id ASC)
+  WHERE status = 'pending' AND client_msg_id IS NULL AND scheduled_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_running_lease
+  ON agent_runs (lease_expires_at ASC)
+  WHERE status = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_group_members_account
+  ON group_members (account_id);
+
+CREATE INDEX IF NOT EXISTS idx_ws_events_created_at
+  ON ws_events (created_at);
 `,
   },
 ];

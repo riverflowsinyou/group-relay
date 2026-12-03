@@ -499,7 +499,8 @@ export class SequenceService {
            AND s.client_msg_id IS NULL
            AND s.scheduled_at IS NOT NULL
            AND s.scheduled_at <= NOW()
-         ORDER BY s.scheduled_at ASC, s.id ASC`
+         ORDER BY s.scheduled_at ASC, s.id ASC
+         LIMIT 50`
       );
 
       for (const due of dueRes.rows) {

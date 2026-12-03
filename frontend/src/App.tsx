@@ -68,6 +68,9 @@ const AppShell: React.FC = () => {
             <NavLink to="/accounts">账号列表</NavLink>
             <NavLink to="/groups">群组与消息</NavLink>
             <NavLink to="/sequences">定时序列</NavLink>
+            <a href="http://127.0.0.1:4004" target="_blank" rel="noreferrer">
+              场景验证台 ↗
+            </a>
           </nav>
         </div>
         <div className="row">

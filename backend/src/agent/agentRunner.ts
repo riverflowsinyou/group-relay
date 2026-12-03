@@ -1737,62 +1737,109 @@ export class AgentRunner {
   }> {
     const deadline = Date.now() + SEND_WAIT_TIMEOUT_MS;
 
-    while (true) {
-      const msg = await this.messageService.getMessageByClientMsgId(clientMsgId);
-      if (!msg) {
+    const formatStatus = (
+      deliveryStatus: string,
+      failCode: string | null
+    ): {
+      contentJson: string;
+      resultSummary: string;
+      isError: boolean;
+      errorCode?: AgentErrorCode;
+      auditVerdict?: string | null;
+    } | null => {
+      if (deliveryStatus === 'accepted' || deliveryStatus === 'sent') {
         return {
-          contentJson: buildErrorToolResult('SEND_FAILED', 'Message record not found'),
-          resultSummary: 'Message record missing',
-          isError: true,
-          errorCode: 'SEND_FAILED',
-          auditVerdict,
-        };
-      }
-
-      if (msg.deliveryStatus === 'accepted' || msg.deliveryStatus === 'sent') {
-        return {
-          contentJson: JSON.stringify({
-            clientMsgId: msg.clientMsgId,
-            deliveryStatus: msg.deliveryStatus,
-          }),
-          resultSummary: `Message ${msg.deliveryStatus} (${msg.clientMsgId.slice(0, 8)})`,
+          contentJson: JSON.stringify({ clientMsgId, deliveryStatus }),
+          resultSummary: `Message ${deliveryStatus} (${clientMsgId.slice(0, 8)})`,
           isError: false,
           auditVerdict,
         };
       }
-
-      if (msg.deliveryStatus === 'failed' || msg.deliveryStatus === 'cancelled') {
+      if (deliveryStatus === 'failed' || deliveryStatus === 'cancelled') {
         const isGroupUnreachable =
-          msg.failCode === 'GROUP_WRITE_FORBIDDEN' || msg.failCode === 'GROUP_UNREACHABLE';
+          failCode === 'GROUP_WRITE_FORBIDDEN' || failCode === 'GROUP_UNREACHABLE';
         const code: AgentErrorCode = isGroupUnreachable ? 'GROUP_UNREACHABLE' : 'SEND_FAILED';
         return {
-          contentJson: buildErrorToolResult(
-            code,
-            `Message failed with ${msg.failCode || msg.deliveryStatus}`
-          ),
-          resultSummary: `Send failed: ${msg.failCode || msg.deliveryStatus}`,
+          contentJson: buildErrorToolResult(code, `Message failed with ${failCode || deliveryStatus}`),
+          resultSummary: `Send failed: ${failCode || deliveryStatus}`,
           isError: true,
           errorCode: code,
           auditVerdict,
         };
       }
+      return null;
+    };
 
-      if (Date.now() >= deadline) {
-        return {
-          contentJson: buildErrorToolResult(
-            'SEND_TIMEOUT',
-            'Timed out waiting for message delivery confirmation',
-            'You may retry with the same idempotency_key to check current status.'
-          ),
-          resultSummary: `Send timed out (${msg.deliveryStatus})`,
-          isError: true,
-          errorCode: 'SEND_TIMEOUT',
-          auditVerdict,
-        };
-      }
+    // Event-driven wakeup (reacts in <1ms on status change instead of 100ms DB polling)
+    return new Promise((resolve) => {
+      let settled = false;
+      let fallbackTimer: NodeJS.Timeout | null = null;
+      let deadlineTimer: NodeJS.Timeout | null = null;
 
-      await sleep(100);
-    }
+      const finish = (res: {
+        contentJson: string;
+        resultSummary: string;
+        isError: boolean;
+        errorCode?: AgentErrorCode;
+        auditVerdict?: string | null;
+      }) => {
+        if (settled) return;
+        settled = true;
+        unsub();
+        if (fallbackTimer) clearInterval(fallbackTimer);
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        resolve(res);
+      };
+
+      const checkDb = async () => {
+        if (settled) return;
+        const msg = await this.messageService.getMessageByClientMsgId(clientMsgId);
+        if (!msg) {
+          finish({
+            contentJson: buildErrorToolResult('SEND_FAILED', 'Message record not found'),
+            resultSummary: 'Message record missing',
+            isError: true,
+            errorCode: 'SEND_FAILED',
+            auditVerdict,
+          });
+          return;
+        }
+        const formatted = formatStatus(msg.deliveryStatus, msg.failCode);
+        if (formatted) finish(formatted);
+      };
+
+      const unsub = this.messageService.onMessageStatusChange((evt) => {
+        if (evt.clientMsgId !== clientMsgId) return;
+        const formatted = formatStatus(evt.deliveryStatus, evt.failCode);
+        if (formatted) finish(formatted);
+      });
+
+      // Multi-instance safety fallback check (every 1s instead of 100ms)
+      fallbackTimer = setInterval(() => {
+        void checkDb().catch(() => {});
+      }, 1000);
+
+      deadlineTimer = setTimeout(async () => {
+        await checkDb().catch(() => {});
+        if (!settled) {
+          const last = await this.messageService.getMessageByClientMsgId(clientMsgId).catch(() => null);
+          finish({
+            contentJson: buildErrorToolResult(
+              'SEND_TIMEOUT',
+              'Timed out waiting for message delivery confirmation',
+              'You may retry with the same idempotency_key to check current status.'
+            ),
+            resultSummary: `Send timed out (${last?.deliveryStatus || 'unknown'})`,
+            isError: true,
+            errorCode: 'SEND_TIMEOUT',
+            auditVerdict,
+          });
+        }
+      }, Math.max(50, deadline - Date.now()));
+
+      // Immediate initial DB check in case status changed before listener attached
+      void checkDb().catch(() => {});
+    });
   }
 
   private async reconcileKickOutcome(

@@ -337,7 +337,8 @@ export class MessageService {
        JOIN accounts a ON a.id = m.account_id
        WHERE m.delivery_status = 'queued'
          AND m.dispatch_state = 'pending'
-         AND a.status = 'online'`
+         AND a.status = 'online'
+       LIMIT 100`
     );
     for (const r of res.rows) {
       this.kickAccountDispatcher(r.account_id);
@@ -355,8 +356,9 @@ export class MessageService {
       if (!acc || acc.status !== 'online') return;
       if (acc.rate_limited_until && acc.rate_limited_until.getTime() > Date.now()) return;
 
-      // Claim earliest pending queued message for this account
-      const nextRes = await this.pool.query<{
+      // Atomically claim earliest pending queued message for this account using FOR UPDATE SKIP LOCKED
+      // (multi-instance safe without lock contention)
+      const claimedRes = await this.pool.query<{
         id: string;
         group_id: string;
         gateway_group_id: string;
@@ -364,17 +366,24 @@ export class MessageService {
         client_msg_id: string;
         text: string;
       }>(
-        `SELECT m.id::text, m.group_id, g.gateway_group_id, g.status AS group_status, m.client_msg_id, m.text
-         FROM messages m
-         JOIN groups g ON g.id = m.group_id
-         WHERE m.account_id = $1
-           AND m.delivery_status = 'queued'
-           AND m.dispatch_state = 'pending'
-         ORDER BY m.created_at ASC, m.id ASC
-         LIMIT 1`,
+        `WITH next_msg AS (
+           SELECT m.id
+           FROM messages m
+           WHERE m.account_id = $1
+             AND m.delivery_status = 'queued'
+             AND m.dispatch_state = 'pending'
+           ORDER BY m.created_at ASC, m.id ASC
+           FOR UPDATE SKIP LOCKED
+           LIMIT 1
+         )
+         UPDATE messages m
+         SET dispatch_state = 'in_flight', send_attempted_at = NOW(), updated_at = NOW()
+         FROM next_msg, groups g
+         WHERE m.id = next_msg.id AND g.id = m.group_id
+         RETURNING m.id::text, m.group_id, g.gateway_group_id, g.status AS group_status, m.client_msg_id, m.text`,
         [accountId]
       );
-      const msg = nextRes.rows[0];
+      const msg = claimedRes.rows[0];
       if (!msg) return;
 
       // If group is already unreachable/left, fail immediately
@@ -382,16 +391,6 @@ export class MessageService {
         await this.markMessageFailed(msg.client_msg_id, msg.group_id, 'GROUP_UNREACHABLE');
         continue;
       }
-
-      // Mark in_flight BEFORE calling gateway (crash safety against duplicate sends!)
-      const claimRes = await this.pool.query(
-        `UPDATE messages
-         SET dispatch_state = 'in_flight', send_attempted_at = NOW(), updated_at = NOW()
-         WHERE id = $1 AND delivery_status = 'queued' AND dispatch_state = 'pending'
-         RETURNING id`,
-        [msg.id]
-      );
-      if (claimRes.rows.length === 0) continue;
 
       try {
         await this.gateway.sendMessage(msg.gateway_group_id, accountId, msg.client_msg_id, msg.text);
@@ -537,7 +536,11 @@ export class MessageService {
    */
   private async reconcileUnknownMessages(): Promise<void> {
     const res = await this.pool.query<{ client_msg_id: string }>(
-      `SELECT client_msg_id FROM messages WHERE delivery_status = 'unknown' AND client_msg_id IS NOT NULL`
+      `SELECT client_msg_id
+       FROM messages
+       WHERE delivery_status = 'unknown' AND client_msg_id IS NOT NULL
+       ORDER BY unknown_since ASC NULLS FIRST
+       LIMIT 50`
     );
     for (const r of res.rows) {
       void this.reconcileSingleUnknown(r.client_msg_id).catch(() => {});

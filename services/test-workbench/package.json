@@ -1,0 +1,10 @@
+{
+  "name": "@group-relay/test-workbench",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc -p tsconfig.json"
+  }
+}

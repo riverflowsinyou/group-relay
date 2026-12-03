@@ -54,11 +54,53 @@ export class GroupService {
        FROM groups ORDER BY created_at DESC`
     );
 
-    const results: GroupDto[] = [];
-    for (const g of groupsRes.rows) {
-      results.push(await this.hydrateGroup(g));
+    if (groupsRes.rows.length === 0) return [];
+    const groupIds = groupsRes.rows.map((g) => g.id);
+
+    // Batched hydration (4 constant queries instead of 1 + 3N queries)
+    const [membersRes, activeAgentsRes, activeSeqsRes] = await Promise.all([
+      this.pool.query<{
+        group_id: string;
+        account_id: string;
+        platform_user_id: string;
+        role: GroupMemberRole;
+      }>(
+        `SELECT group_id, account_id, platform_user_id, role
+         FROM group_members
+         WHERE group_id = ANY($1::uuid[])
+         ORDER BY CASE role WHEN 'creator' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, account_id ASC`,
+        [groupIds]
+      ),
+      this.pool.query<{ group_id: string; id: string }>(
+        "SELECT group_id, id FROM agent_runs WHERE group_id = ANY($1::uuid[]) AND status = 'running'",
+        [groupIds]
+      ),
+      this.pool.query<{ group_id: string; id: string }>(
+        "SELECT group_id, id FROM sequence_runs WHERE group_id = ANY($1::uuid[]) AND status = 'running'",
+        [groupIds]
+      ),
+    ]);
+
+    const membersByGroup = new Map<string, GroupDto['members']>();
+    for (const m of membersRes.rows) {
+      const list = membersByGroup.get(m.group_id) || [];
+      list.push({ accountId: m.account_id, platformUserId: m.platform_user_id, role: m.role });
+      membersByGroup.set(m.group_id, list);
     }
-    return results;
+    const agentByGroup = new Map(activeAgentsRes.rows.map((r) => [r.group_id, r.id]));
+    const seqByGroup = new Map(activeSeqsRes.rows.map((r) => [r.group_id, r.id]));
+
+    return groupsRes.rows.map((g) => ({
+      id: g.id,
+      gatewayGroupId: g.gateway_group_id,
+      status: g.status,
+      creatorAccountId: g.creator_account_id,
+      agentEnabled: g.agent_enabled,
+      autoKickEnabled: g.auto_kick_enabled,
+      members: membersByGroup.get(g.id) || [],
+      activeSequenceRunId: seqByGroup.get(g.id) ?? null,
+      activeAgentRunId: agentByGroup.get(g.id) ?? null,
+    }));
   }
 
   public async getGroup(groupId: string): Promise<GroupDto> {

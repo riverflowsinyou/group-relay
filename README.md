@@ -39,7 +39,8 @@ npm run dev
 | 服务 | 默认端口 | 访问地址 / 健康检查 | 说明 |
 |---|---|---|---|
 | **操作控制台前端 (React + Vite)** | `5173` | http://127.0.0.1:5173 | 操作员入口（内置 `/api` 与 `/ws` 反向代理至 `3000`） |
-| **后端 API & WebSocket** | `3000` | http://127.0.0.1:3000/api/health <br> `ws://127.0.0.1:3000/ws` | 核心业务后端，启动时自动校验数据库 schema 版本 |
+| **场景验证与链路追踪台** | `4004` | http://127.0.0.1:4004 | 独立可视化验证服务，支持一键跑完 15 个核心场景并查看完整跨服务调用链路 |
+| **后端 API & WebSocket** | `3000` | http://127.0.0.1:3000/api/health <br> `ws://127.0.0.1:3000/ws` | 核心业务后端（`schemaVersion=2`），启动时自动校验数据库 schema 版本 |
 | **模拟消息网关 (2.1)** | `4001` | http://127.0.0.1:4001/health | 模拟外部消息网关（HTTP + SSE + `/admin/*` 演示控制端点） |
 | **模拟 Agent 服务 (2.2)** | `4002` | http://127.0.0.1:4002/health | 模拟外部 Agent 与内容审计（支持 `/admin/config` 切换故障场景） |
 | **真实 LLM Agent 服务 (C2 选做)** | `4003` | http://127.0.0.1:4003/health | 独立服务（按需启动 `npm run dev:llm-agent`），支持 Claude / Gemini |
@@ -160,8 +161,9 @@ group-relay/
 ├── .env.example                  # 环境变量示例
 ├── packages/shared/              # 共享类型、账号转移矩阵、Agent 工具 Schema
 ├── services/
-│   ├── mock-gateway/             # 2.1 模拟消息网关（HTTP + SSE + 故障注入）
-│   ├── mock-agent/               # 2.2 模拟 Agent 服务（工具协议 + 审计 + 场景控制）
+│   ├── mock-gateway/             # 2.1 模拟消息网关（HTTP + SSE + 故障注入 + 链路追踪）
+│   ├── mock-agent/               # 2.2 模拟 Agent 服务（工具协议 + 审计 + 场景控制 + 链路追踪）
+│   ├── test-workbench/           # 独立全场景验证与跨服务链路追踪台（端口 4004）
 │   └── llm-agent/                # C2 真实 LLM Agent 服务（Claude / Gemini）
 ├── backend/
 │   ├── src/

@@ -7,6 +7,7 @@
     "services/mock-gateway",
     "services/mock-agent",
     "services/llm-agent",
+    "services/test-workbench",
     "backend",
     "frontend"
   ],
@@ -18,10 +19,11 @@
     "dev:gateway": "npm --workspace=services/mock-gateway run dev",
     "dev:agent": "npm --workspace=services/mock-agent run dev",
     "dev:llm-agent": "npm --workspace=services/llm-agent run dev",
+    "dev:workbench": "npm --workspace=services/test-workbench run dev",
     "dev:backend": "npm --workspace=backend run dev",
     "dev:frontend": "npm --workspace=frontend run dev",
-    "dev": "concurrently -n gateway,agent,backend,frontend -c blue,magenta,green,cyan \"npm run dev:gateway\" \"npm run dev:agent\" \"npm run dev:backend\" \"npm run dev:frontend\"",
-    "build": "npm --workspace=packages/shared run build && npm --workspace=services/mock-gateway run build && npm --workspace=services/mock-agent run build && npm --workspace=services/llm-agent run build && npm --workspace=backend run build && npm --workspace=frontend run build",
+    "dev": "concurrently -n gateway,agent,backend,frontend,workbench -c blue,magenta,green,cyan,yellow \"npm run dev:gateway\" \"npm run dev:agent\" \"npm run dev:backend\" \"npm run dev:frontend\" \"npm run dev:workbench\"",
+    "build": "npm --workspace=packages/shared run build && npm --workspace=services/mock-gateway run build && npm --workspace=services/mock-agent run build && npm --workspace=services/llm-agent run build && npm --workspace=services/test-workbench run build && npm --workspace=backend run build && npm --workspace=frontend run build",
     "test:backend": "npm --workspace=backend run test",
     "test:e2e": "npm --workspace=frontend run test:e2e"
   },

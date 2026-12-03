@@ -4,8 +4,9 @@ import crypto from 'node:crypto';
 export function createPool(databaseUrl: string): pg.Pool {
   return new pg.Pool({
     connectionString: databaseUrl,
-    max: 20,
+    max: Number(process.env.DB_POOL_MAX || 20),
     idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
   });
 }
 

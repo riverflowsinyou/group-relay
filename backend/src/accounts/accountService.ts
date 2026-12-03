@@ -508,7 +508,9 @@ export class AccountService {
   public async recoverExpiredRateLimits(): Promise<void> {
     const expired = await this.pool.query<{ id: string }>(
       `SELECT id FROM accounts
-       WHERE status = 'rate_limited' AND rate_limited_until IS NOT NULL AND rate_limited_until <= NOW()`
+       WHERE status = 'rate_limited' AND rate_limited_until IS NOT NULL AND rate_limited_until <= NOW()
+       ORDER BY rate_limited_until ASC
+       LIMIT 100`
     );
 
     for (const row of expired.rows) {

@@ -204,10 +204,7 @@ describe('Group Relay Platform Integration Tests', () => {
       await expect(createBackendRuntime(cfg, { pool })).rejects.toThrow(/behind expected version/i);
 
       // Restore migration version
-      await pool.query(
-        "INSERT INTO schema_migrations (version, name) VALUES ($1, '001_initial_schema') ON CONFLICT DO NOTHING",
-        [EXPECTED_SCHEMA_VERSION]
-      );
+      await runMigrations(pool);
     } finally {
       await pool.end();
     }

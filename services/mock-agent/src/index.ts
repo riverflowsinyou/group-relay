@@ -29,6 +29,9 @@ export type MockAgentScenario =
   | 's5_retry_same_key'
   | 's6_bad_json_and_unknown_tool'
   | 'three_bad_json'
+  | 'bad_json_surrounded_by_text'
+  | 'invalid_shape_two_blocks'
+  | 'audit_fail_then_recover'
   | 'duplicate_tool_use_id'
   | 'invalid_input'
   | 'infinite_loop'
@@ -42,9 +45,24 @@ export type AuditMode =
   | 'fail'
   | '500'
   | 'bad_json'
+  | 'missing_verdict'
   | 'unknown_verdict'
   | 'fail_twice_then_pass'
   | 'hang';
+
+export interface AgentTraceEntry {
+  id: number;
+  timestamp: string;
+  tsMs: number;
+  service: 'mock-agent';
+  kind: 'http';
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  requestBody?: unknown;
+  responseBody?: unknown;
+}
 
 interface RunSession {
   runId: string;
@@ -119,6 +137,8 @@ export class MockAgentServer {
   private auditMode: AuditMode = 'pass';
   private auditCallsPerRun = new Map<string, number>();
   private turnDelayMs = 20;
+  private traces: AgentTraceEntry[] = [];
+  private nextTraceId = 1;
 
   public stats = {
     turnCalls: [] as Array<{ runId: string; messageCount: number; at: number }>,
@@ -142,7 +162,16 @@ export class MockAgentServer {
     this.auditMode = 'pass';
     this.auditCallsPerRun.clear();
     this.turnDelayMs = 20;
+    this.traces = [];
+    this.nextTraceId = 1;
     this.stats = { turnCalls: [], auditCalls: [] };
+  }
+
+  private pushTrace(entry: Omit<AgentTraceEntry, 'id'>): void {
+    this.traces.push({ id: this.nextTraceId++, ...entry });
+    if (this.traces.length > 600) {
+      this.traces.splice(0, this.traces.length - 600);
+    }
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -171,9 +200,56 @@ export class MockAgentServer {
       return sendJson(res, 200, { stats: this.stats, scenario: this.scenario, auditMode: this.auditMode });
     }
 
+    if (method === 'GET' && path === '/admin/traces') {
+      return sendJson(res, 200, { traces: this.traces });
+    }
+
+    if (method === 'DELETE' && path === '/admin/traces') {
+      this.traces = [];
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Wrap response to trace /agent/turn and /agent/audit
+    const traceStart = Date.now();
+    let capturedReqBody: unknown = undefined;
+    let capturedStatus = 200;
+    const origWriteHead = res.writeHead.bind(res);
+    const origEnd = res.end.bind(res);
+    if (path.startsWith('/agent/')) {
+      res.writeHead = ((statusCode: number, ...args: any[]) => {
+        capturedStatus = statusCode;
+        return (origWriteHead as any)(statusCode, ...args);
+      }) as typeof res.writeHead;
+      res.end = ((chunk?: any, ...args: any[]) => {
+        let respBody: unknown = undefined;
+        if (chunk !== undefined && chunk !== null) {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          try {
+            respBody = JSON.parse(text);
+          } catch {
+            respBody = text.slice(0, 600);
+          }
+        }
+        this.pushTrace({
+          timestamp: new Date(traceStart).toISOString(),
+          tsMs: traceStart,
+          service: 'mock-agent',
+          kind: 'http',
+          method,
+          path,
+          status: capturedStatus,
+          durationMs: Date.now() - traceStart,
+          requestBody: capturedReqBody,
+          responseBody: respBody,
+        });
+        return (origEnd as any)(chunk, ...args);
+      }) as typeof res.end;
+    }
+
     // POST /agent/audit
     if (method === 'POST' && path === '/agent/audit') {
       const body = await readJsonBody(req);
+      capturedReqBody = body;
       const text = String(body.text ?? '');
       const groupId = String(body.groupId ?? '');
       this.stats.auditCalls.push({ text, groupId, at: Date.now() });
@@ -191,6 +267,9 @@ export class MockAgentServer {
       }
       if (this.auditMode === 'bad_json') {
         return sendRaw(res, 200, '```json\n{"verdict":"pass"}\n```', 'application/json');
+      }
+      if (this.auditMode === 'missing_verdict') {
+        return sendJson(res, 200, { reason: 'verdict field missing' });
       }
       if (this.auditMode === 'unknown_verdict') {
         return sendJson(res, 200, { verdict: 'maybe', reason: 'uncertain' });
@@ -215,6 +294,12 @@ export class MockAgentServer {
     // POST /agent/turn
     if (method === 'POST' && path === '/agent/turn') {
       const body = await readJsonBody(req);
+      capturedReqBody = {
+        runId: body.runId,
+        toolCount: Array.isArray(body.tools) ? body.tools.length : 0,
+        messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
+        lastMessage: Array.isArray(body.messages) ? body.messages[body.messages.length - 1] : null,
+      };
       const runId = typeof body.runId === 'string' ? body.runId : '';
       if (!runId) {
         return sendJson(res, 400, { code: 'RUN_ID_REQUIRED', message: 'runId is required' });
@@ -269,6 +354,80 @@ export class MockAgentServer {
 
       if (this.scenario === 'three_bad_json') {
         return sendRaw(res, 200, '```json\n{"stop_reason":"end_turn","content":[{"type":"text","text":"oops"}]}\n```', 'application/json');
+      }
+
+      if (this.scenario === 'bad_json_surrounded_by_text') {
+        if (turn === 1) {
+          return sendRaw(
+            res,
+            200,
+            'Sure! Here is the JSON: {"stop_reason":"end_turn","content":[{"type":"text","text":"hi"}]} Hope that helps!',
+            'application/json'
+          );
+        }
+        return sendJson(res, 200, {
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Recovered from wrapped text response.' }],
+        });
+      }
+
+      if (this.scenario === 'invalid_shape_two_blocks') {
+        if (turn === 1) {
+          return sendJson(res, 200, {
+            stop_reason: 'end_turn',
+            content: [
+              { type: 'text', text: 'block 1' },
+              { type: 'text', text: 'block 2' },
+            ],
+          });
+        }
+        return sendJson(res, 200, {
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Recovered from invalid 2-block shape.' }],
+        });
+      }
+
+      if (this.scenario === 'audit_fail_then_recover') {
+        const key = `audit_idem_${runId}`;
+        if (turn === 1) {
+          // Contains FORBIDDEN_WORD -> audit returns fail -> AUDIT_REJECTED (key must NOT be consumed!)
+          return sendJson(res, 200, {
+            stop_reason: 'tool_use',
+            content: [
+              {
+                type: 'tool_use',
+                id: `tu_${runId}_1`,
+                name: 'send_message',
+                input: { text: 'Contains FORBIDDEN_WORD', idempotency_key: key },
+              },
+            ],
+          });
+        }
+        if (turn === 2) {
+          // Reuses SAME idempotency_key with clean text -> must pass audit & send!
+          return sendJson(res, 200, {
+            stop_reason: 'tool_use',
+            content: [
+              {
+                type: 'tool_use',
+                id: `tu_${runId}_2`,
+                name: 'send_message',
+                input: { text: 'Clean rephrased message after audit rejection', idempotency_key: key },
+              },
+            ],
+          });
+        }
+        return sendJson(res, 200, {
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              id: `tu_${runId}_3`,
+              name: 'finish',
+              input: { summary: 'Rephrased and sent after AUDIT_REJECTED with same idempotency_key' },
+            },
+          ],
+        });
       }
 
       if (this.scenario === 's6_bad_json_and_unknown_tool') {

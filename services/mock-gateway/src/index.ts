@@ -52,6 +52,22 @@ interface GroupState {
   byClientId: Map<string, GroupMessageRecord[]>;
 }
 
+export interface TraceEntry {
+  id: number;
+  timestamp: string;
+  tsMs: number;
+  service: 'mock-gateway';
+  kind: 'http' | 'sse';
+  method?: string;
+  path?: string;
+  status?: number;
+  durationMs?: number;
+  requestBody?: unknown;
+  responseBody?: unknown;
+  eventType?: string;
+  eventData?: unknown;
+}
+
 export interface FaultConfig {
   global503: boolean;
   byClientId503: boolean;
@@ -94,7 +110,7 @@ export interface FaultConfig {
     type: '500';
   }>;
   nextKickFaults: Array<{
-    type: 'NETWORK_TIMEOUT_KICKED' | 'NETWORK_TIMEOUT_NOT_KICKED';
+    type: 'NETWORK_TIMEOUT_KICKED' | 'NETWORK_TIMEOUT_NOT_KICKED' | 'OWNER_LEFT' | 'NO_PERMISSION';
   }>;
 }
 
@@ -156,6 +172,8 @@ export class MockGatewayServer {
   private nextEventId = 1;
   private sseClients = new Set<ServerResponse>();
   private faults: FaultConfig = defaultFaults();
+  private traces: TraceEntry[] = [];
+  private nextTraceId = 1;
   private server: http.Server;
 
   // Metrics for tests to inspect gateway behavior
@@ -185,7 +203,16 @@ export class MockGatewayServer {
     this.events = [];
     this.nextEventId = 1;
     this.faults = defaultFaults();
+    this.traces = [];
+    this.nextTraceId = 1;
     this.stats = { sendCalls: [], promoteCalls: 0, kickCalls: 0 };
+  }
+
+  private pushTrace(entry: Omit<TraceEntry, 'id'>): void {
+    this.traces.push({ id: this.nextTraceId++, ...entry });
+    if (this.traces.length > 600) {
+      this.traces.splice(0, this.traces.length - 600);
+    }
   }
 
   private getOrCreateAccount(accountId: string): AccountState {
@@ -210,6 +237,15 @@ export class MockGatewayServer {
     const eventId = this.nextEventId++;
     const evt: GatewayEvent = { eventId, type, ...payload };
     this.events.push(evt);
+    const now = Date.now();
+    this.pushTrace({
+      timestamp: new Date(now).toISOString(),
+      tsMs: now,
+      service: 'mock-gateway',
+      kind: 'sse',
+      eventType: type,
+      eventData: evt,
+    });
     this.broadcastSse(evt);
     return evt;
   }
@@ -293,6 +329,50 @@ export class MockGatewayServer {
       return sendJson(res, 200, { ok: true, service: 'mock-gateway' });
     }
 
+    // Attach lightweight HTTP trace recorder for all gateway API requests (excluding SSE stream)
+    const shouldTrace = path !== '/events';
+    const traceStart = Date.now();
+    let capturedReqBody: unknown = undefined;
+    let capturedStatus = 200;
+    const origWriteHead = res.writeHead.bind(res);
+    const origEnd = res.end.bind(res);
+    if (shouldTrace) {
+      res.writeHead = ((statusCode: number, ...args: any[]) => {
+        capturedStatus = statusCode;
+        return (origWriteHead as any)(statusCode, ...args);
+      }) as typeof res.writeHead;
+      res.end = ((chunk?: any, ...args: any[]) => {
+        let respBody: unknown = undefined;
+        if (chunk !== undefined && chunk !== null) {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          try {
+            respBody = JSON.parse(text);
+          } catch {
+            respBody = text.slice(0, 500);
+          }
+        }
+        this.pushTrace({
+          timestamp: new Date(traceStart).toISOString(),
+          tsMs: traceStart,
+          service: 'mock-gateway',
+          kind: 'http',
+          method,
+          path: url.pathname + url.search,
+          status: capturedStatus,
+          durationMs: Date.now() - traceStart,
+          requestBody: capturedReqBody,
+          responseBody: respBody,
+        });
+        return (origEnd as any)(chunk, ...args);
+      }) as typeof res.end;
+    }
+
+    const readTrackedBody = async () => {
+      const b = await readJsonBody(req);
+      capturedReqBody = b;
+      return b;
+    };
+
     if (this.faults.global503 && path !== '/events') {
       return sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: 'Gateway temporarily unavailable' });
     }
@@ -372,7 +452,7 @@ export class MockGatewayServer {
 
     // POST /groups
     if (method === 'POST' && path === '/groups') {
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const creatorAccountId = String(body.creatorAccountId || '');
       const acc = this.getOrCreateAccount(creatorAccountId);
       if (!this.checkAccountOperational(acc, res)) return;
@@ -422,7 +502,7 @@ export class MockGatewayServer {
       const group = this.groups.get(groupId);
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
 
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const accountId = String(body.accountId || '');
       const inviteLink = String(body.inviteLink || '');
       const acc = this.getOrCreateAccount(accountId);
@@ -485,7 +565,7 @@ export class MockGatewayServer {
       const group = this.groups.get(groupId);
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
 
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const byAccountId = String(body.byAccountId || '');
       const accountId = String(body.accountId || '');
       const byAcc = this.getOrCreateAccount(byAccountId);
@@ -516,7 +596,7 @@ export class MockGatewayServer {
       const group = this.groups.get(groupId);
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
 
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const byAccountId = String(body.byAccountId || '');
       const targetPlatformUserId = String(body.targetPlatformUserId || '');
       const byAcc = this.getOrCreateAccount(byAccountId);
@@ -534,6 +614,12 @@ export class MockGatewayServer {
 
       const kickFault = this.faults.nextKickFaults.shift();
       if (kickFault) {
+        if (kickFault.type === 'OWNER_LEFT') {
+          return sendJson(res, 409, { code: 'OWNER_LEFT', message: 'Group owner has left (injected)' });
+        }
+        if (kickFault.type === 'NO_PERMISSION') {
+          return sendJson(res, 403, { code: 'NO_PERMISSION', message: 'No permission to kick (injected)' });
+        }
         if (kickFault.type === 'NETWORK_TIMEOUT_KICKED') {
           setTimeout(() => {
             group.members.delete(targetPlatformUserId);
@@ -561,7 +647,7 @@ export class MockGatewayServer {
       const group = this.groups.get(groupId);
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
 
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const accountId = String(body.accountId || '');
       const acc = this.getOrCreateAccount(accountId);
       if (!this.checkAccountOperational(acc, res)) return;
@@ -624,7 +710,7 @@ export class MockGatewayServer {
       const group = this.groups.get(groupId);
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
 
-      const body = await readJsonBody(req);
+      const body = await readTrackedBody();
       const accountId = String(body.accountId || '');
       const clientMsgId = String(body.clientMsgId || '');
       const text = String(body.text || '');
@@ -854,6 +940,44 @@ export class MockGatewayServer {
       const group = this.groups.get(String(body.groupId || ''));
       if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
       group.writeForbidden = Boolean(body.forbidden ?? true);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && path === '/admin/traces') {
+      return sendJson(res, 200, { traces: this.traces });
+    }
+
+    if (method === 'DELETE' && path === '/admin/traces') {
+      this.traces = [];
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && path === '/admin/backfill-offline-message') {
+      const body = await readJsonBody(req);
+      const groupId = String(body.groupId || '');
+      const group = this.groups.get(groupId);
+      if (!group) return sendJson(res, 404, { code: 'GROUP_NOT_FOUND', message: 'Group not found' });
+      const accountId = String(body.accountId || 'acc-1');
+      const acc = this.getOrCreateAccount(accountId);
+      const msgId = String(body.msgId || `msg_backfill_${crypto.randomBytes(5).toString('hex')}`);
+      const sentAt = String(body.sentAt || new Date(Date.now() - 3600_000).toISOString());
+      const text = String(body.text || 'Historical message from offline account');
+      const evt = this.emitEvent('message', {
+        groupId,
+        msgId,
+        senderPlatformUserId: acc.platformUserId,
+        text,
+        sentAt,
+      });
+      return sendJson(res, 200, { ok: true, msgId, eventId: evt.eventId, sentAt });
+    }
+
+    if (method === 'POST' && path === '/admin/expire-media') {
+      const body = await readJsonBody(req);
+      const mediaId = String(body.mediaId || '');
+      const media = this.mediaStore.get(mediaId);
+      if (!media) return sendJson(res, 404, { code: 'NOT_FOUND', message: 'Media not found' });
+      media.expired = true;
       return sendJson(res, 200, { ok: true });
     }
 
