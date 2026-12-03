@@ -2,6 +2,11 @@
 
 基于 **Node.js + TypeScript + PostgreSQL 16 + React 18 (Vite)** 实现的多账号群组消息平台后端、操作控制台与模拟外部服务套件。
 
+### 工程文档索引
+- **[系统架构设计与高并发一致性细节](docs/architecture.md)**：系统拓扑图、PostgreSQL 21 张核心表与部分唯一/热点索引设计、6 项进程崩溃恢复不变量（Write-Ahead 出站、终态单事务原子副作用、Agent 租约与断点续跑、SSE 双写死信自愈等）及千万级高并发演进方案。
+- **[业务规则、状态机流转与接口协议说明](docs/business-flows.md)**：RBAC 与双 Token 重用熔断序列图、服务账号 6 状态机、出站消息投递状态机、建群/`leave-all` 异步任务、Agent 工具循环与审计规则、定时序列变量溯源与选号策略。
+- **[日志监控、链路追踪与全量测试用例说明](docs/observability-and-testing.md)**：`x-request-id` 追踪、WS 实时风险告警、网关死信队列（DLQ）、跨服务调用链瀑布台、Prometheus/OTel 生产指标建议，以及全部 **36 项测试用例清单**（后端 16 项 + 场景验证台 15 项 + Playwright E2E 5 项）。
+
 ---
 
 ## 一、 快速启动指南
@@ -130,9 +135,9 @@ AGENT_URL=http://127.0.0.1:4003 npm run dev:backend
 ```bash
 npm run test:backend
 ```
-包含 3 个测试套件共 **15 项集成测试**：
+包含 3 个测试套件共 **16 项集成测试**（逐条说明见 [docs/observability-and-testing.md](docs/observability-and-testing.md)）：
 - `backend/tests/platform.integration.test.ts`（10 项）：覆盖 A0、A1、A2、A3、A4、A5、B1、B2、B3、B4、S1–S8 与 C1。
-- `backend/tests/restart.integration.test.ts`（2 项）：覆盖进程停机事件补拉、Agent 运行中重启以原 `runId` 恢复不重发、序列重启单步重排与 `GROUP_WRITE_FORBIDDEN` 联动终止。
+- `backend/tests/restart.integration.test.ts`（3 项）：覆盖进程停机事件补拉、Agent 运行中重启以原 `runId` 恢复不重发、建群 Job 重启续跑、SSE 乱序推送、序列重启单步重排与 `GROUP_WRITE_FORBIDDEN` 联动终止。
 - `backend/tests/edge-cases.integration.test.ts`（3 项）：覆盖 `504` + `by-client-id` `503` 恢复、Agent `DUPLICATE_TOOL_USE_ID` / `INVALID_INPUT` / `huge_limit` / `autoKickEnabled=true` / `infinite_loop` / `TURN_TIMEOUT`、序列 `rate_limited` 顺延与缺号跳过。
 
 ### 2. Playwright 端到端测试（C3）
@@ -159,6 +164,7 @@ group-relay/
 ├── docker-compose.yml            # PostgreSQL 16
 ├── package.json                  # npm workspaces 根脚本
 ├── .env.example                  # 环境变量示例
+├── docs/                         # 架构设计、业务状态机、日志监控与全量测试矩阵文档
 ├── packages/shared/              # 共享类型、账号转移矩阵、Agent 工具 Schema
 ├── services/
 │   ├── mock-gateway/             # 2.1 模拟消息网关（HTTP + SSE + 故障注入 + 链路追踪）
@@ -176,7 +182,7 @@ group-relay/
 │   │   ├── agent/                # Agent 运行器（PG 单活锁、租约心跳、待处理合并、审计重试、幂等、重启恢复）
 │   │   ├── sequences/            # 序列预检、变量继承溯源、并发互斥、延迟排期与重启单步重排
 │   │   └── ws/                   # WS 认证握手、全局单调 seq 推送与 sinceSeq 断线补发
-│   └── tests/                    # 15 项真实 PG 集成测试
+│   └── tests/                    # 16 项真实 PG 集成测试
 └── frontend/
     ├── src/                      # React 18 控制台（5 个核心页面 + 单飞 401 续期 + WS 断线补齐）
     └── e2e/                      # 5 项 Playwright E2E 测试
