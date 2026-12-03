@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import {
   api,
   ApiClientError,
+  getAccessToken,
   type AgentRunItem,
   type GroupItem,
   type JobItem,
@@ -259,7 +260,30 @@ export const GroupDetailPage: React.FC = () => {
                   <div>{m.text}</div>
                   {m.localFilePath && (
                     <div className="muted mono" style={{ marginTop: 4 }}>
-                      附件已保存：{m.localFilePath}
+                      附件已保存：{m.localFilePath}{' '}
+                      <button
+                        type="button"
+                        style={{ padding: '2px 6px', fontSize: 11, marginLeft: 6 }}
+                        onClick={async () => {
+                          const parts = m.localFilePath!.split(/[\\/]/);
+                          const filename = parts[parts.length - 1];
+                          const groupSeg = parts[parts.length - 2];
+                          if (!filename || !groupSeg) return;
+                          const resp = await fetch(
+                            `/api/media/${encodeURIComponent(groupSeg)}/${encodeURIComponent(filename)}`,
+                            {
+                              headers: { Authorization: `Bearer ${getAccessToken() || ''}` },
+                              credentials: 'include',
+                            }
+                          );
+                          if (!resp.ok) return;
+                          const blob = await resp.blob();
+                          const url = URL.createObjectURL(blob);
+                          window.open(url, '_blank');
+                        }}
+                      >
+                        预览附件
+                      </button>
                     </div>
                   )}
                 </div>

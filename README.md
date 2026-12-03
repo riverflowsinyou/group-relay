@@ -4,125 +4,178 @@
 
 ---
 
-## 目录结构
-
-```text
-group-relay/
-├── docker-compose.yml            # PostgreSQL 16 容器编排
-├── package.json                  # npm workspaces 根脚本
-├── .env.example                  # 环境变量示例
-├── packages/
-│   └── shared/                   # 共享类型定义、账号状态转移矩阵、Agent 工具 Schema
-├── services/
-│   ├── mock-gateway/             # 模拟外部消息网关（2.1 HTTP + SSE + 故障注入控制端点）
-│   ├── mock-agent/               # 模拟外部 Agent 服务（2.2 工具协议 + 审计 + 场景/故障控制）
-│   └── llm-agent/                # (C2) 真实 LLM Agent 独立服务（支持 Claude / Gemini，完全兼容 2.2 协议）
-├── backend/
-│   ├── src/
-│   │   ├── db/                   # 幂等迁移、Schema 版本启动门禁、Seed 初始化
-│   │   ├── auth/                 # 15m JWT + HttpOnly Refresh Cookie 轮换与重用吊销 + RBAC
-│   │   ├── accounts/             # 严格账号状态机、CAS 并发控制、终态原子副作用、限流自动恢复
-│   │   ├── gateway/              # 网关 HTTP 客户端与持久化游标 SSE 消费者（含 DB 失败容错）
-│   │   ├── messages/             # 预写持久化出站队列、504 恢复、游标分页、C1 媒体下载与清理
-│   │   ├── groups/               # 异步建群任务（邀请/入群/升权重试）与 leave-all 生命周期任务
-│   │   ├── agent/                # Agent 运行器（跨实例单活锁、待处理合并、审计重试、幂等、重启恢复）
-│   │   ├── sequences/            # 定时序列预检、变量继承溯源、并发互斥、延迟排期与重启单步重排
-│   │   └── ws/                   # WebSocket 认证握手、全局单调 seq 推送与 sinceSeq 断线补发
-│   └── tests/                    # 真实 PostgreSQL 集成测试（覆盖 A0–A5、B1–B4、S1–S8、C1 与重启恢复）
-└── frontend/
-    ├── src/                      # React 18 + TS 控制台（登录、账号、群详情、Agent 详情、定时序列）
-    └── e2e/                      # (C3) Playwright 端到端测试
-```
-
----
-
-## 快速启动
+## 一、 快速启动指南
 
 ### 1. 环境要求
-- Node.js >= 20
-- Docker / Docker Compose（用于运行 PostgreSQL 16）
+- **Node.js** >= 20（推荐 20 LTS）
+- **Docker / Docker Compose**（用于启动 PostgreSQL 16）
 
-### 2. 安装依赖与启动数据库
+### 2. 首次初始化（仅需执行一次）
 ```bash
-# 安装所有 workspace 依赖
+# 1) 安装所有 workspace 依赖
 npm install
 
-# 构建共享模块与全部服务
+# 2) 构建共享模块与全部服务（可选，dev 模式直接 tsx 热运行）
 npm run build
 
-# 启动 PostgreSQL 16
+# 3) 启动 PostgreSQL 16 容器
 npm run db:up
 
-# 执行数据库迁移并写入种子数据（admin/admin, viewer/viewer, acc-1..acc-5, 示例序列）
+# 4) 执行数据库迁移并写入种子数据
 npm run migrate
 npm run seed
 ```
 
-### 3. 启动全部服务（开发模式）
+### 3. 一键启动全部服务
 ```bash
 npm run dev
 ```
-启动后的默认端口：
-- **控制台前端**：http://127.0.0.1:5173
-- **后端 API & WS**：http://127.0.0.1:3000（`GET /api/health`、`WS /ws`）
-- **模拟消息网关**：http://127.0.0.1:4001
-- **模拟 Agent 服务**：http://127.0.0.1:4002
+> 也可以使用独立终端分别启动各服务：`npm run dev:gateway`、`npm run dev:agent`、`npm run dev:backend`、`npm run dev:frontend`。
 
-预置控制台账号：
-- 管理员：`admin` / `admin`（全部读写权限）
-- 只读观察员：`viewer` / `viewer`（仅查看，不显示写按钮且写接口返回 `403 FORBIDDEN`）
+---
 
-### 4. 切换至真实 LLM Agent 服务（C2 选做）
-`services/llm-agent` 实现了与 2.2 完全一致的 `POST /agent/turn` 与 `POST /agent/audit` 协议：
+## 二、 访问地址与端口一览
+
+| 服务 | 默认端口 | 访问地址 / 健康检查 | 说明 |
+|---|---|---|---|
+| **操作控制台前端 (React + Vite)** | `5173` | http://127.0.0.1:5173 | 操作员入口（内置 `/api` 与 `/ws` 反向代理至 `3000`） |
+| **后端 API & WebSocket** | `3000` | http://127.0.0.1:3000/api/health <br> `ws://127.0.0.1:3000/ws` | 核心业务后端，启动时自动校验数据库 schema 版本 |
+| **模拟消息网关 (2.1)** | `4001` | http://127.0.0.1:4001/health | 模拟外部消息网关（HTTP + SSE + `/admin/*` 演示控制端点） |
+| **模拟 Agent 服务 (2.2)** | `4002` | http://127.0.0.1:4002/health | 模拟外部 Agent 与内容审计（支持 `/admin/config` 切换故障场景） |
+| **真实 LLM Agent 服务 (C2 选做)** | `4003` | http://127.0.0.1:4003/health | 独立服务（按需启动 `npm run dev:llm-agent`），支持 Claude / Gemini |
+| **PostgreSQL 16** | `5432` | `postgres://postgres:postgres@127.0.0.1:5432/group_relay` | 由 `docker-compose.yml` 启动 |
+
+> 环境变量模板见 [.env.example](.env.example)，后端支持 `PORT`、`DATABASE_URL`、`GATEWAY_URL`、`AGENT_URL`、`AGENT_TURN_TIMEOUT_MS`、`MEDIA_DIR`、`MEDIA_RETENTION_DAYS`、`JWT_SECRET`。
+
+---
+
+## 三、 预置测试账号与初始数据
+
+执行 `npm run seed` 后自动预置以下数据（可重复执行，幂等）：
+
+### 1. 控制台登录账号
+
+| 用户名 | 密码 | 角色 | 权限说明 |
+|---|---|---|---|
+| `admin` | `admin` | `admin` | 全部读写权限（连接/管理账号、建群/退群、发消息、开关 Agent/AutoKick、启动定时序列） |
+| `viewer` | `viewer` | `viewer` | **只读权限**：页面不显示任何写操作按钮；直接调用任何写 API 均返回 `403 FORBIDDEN` |
+
+### 2. 预置服务账号（初始 `status = idle`，`platformUserId = null`）
+- `acc-1`、`acc-2`、`acc-3`、`acc-4`、`acc-5`
+
+### 3. 预置示例定时序列
+- **活动开场通知序列**：
+  - 第 1 步（`admin`，延迟 2s）：`{event} 将于 {time} 开始，请提前准备`
+  - 第 2 步（`member`，延迟 2s）：`提醒：{event} 的资料已上传到 {location}`
+
+---
+
+## 四、 启动后手动测试演示路径
+
+启动 `npm run dev` 后，按以下步骤可在浏览器 http://127.0.0.1:5173 完整体验全部功能：
+
+1. **权限验证**：先用 `viewer / viewer` 登录，确认账号列表、群详情与序列页均无写操作按钮；退出登录。
+2. **账号连接与建群**：用 `admin / admin` 登录 → 在 **账号列表** 点击 `acc-1`、`acc-2`、`acc-3` 的 **重连**（进入 `online`）→ 切换到 **群组与消息**，以 `acc-1` 为群主、`acc-2` 和 `acc-3` 为初始成员点击 **建群**（`acc-2` 自动升为 `admin`）。
+3. **实时消息与 Agent 自动应答**：进入群详情，点击 **开启 Agent**，复制页面显示的 `网关群 ID`（形如 `gw_grp_xxx`），在终端向模拟网关注入一条外部用户消息：
+   ```bash
+   curl -X POST http://127.0.0.1:4001/admin/inject-message \
+     -H 'Content-Type: application/json' \
+     -d '{"groupId":"<替换为你的网关群ID>","senderPlatformUserId":"ext_demo_1","text":"你好，请问活动几点开始？"}'
+   ```
+   页面将实时出现该外部消息、Agent 自动调用 `get_recent_messages → send_message → finish` 的回复消息与运行卡片；点击运行 ID 可查看每一步工具调用、入参、审计结论与原始响应体。
+4. **模拟审计阻塞 / 协议错误**：可随时切换模拟 Agent 行为后再次注入消息：
+   ```bash
+   # 模拟审计连续 500 -> 群详情出现醒目 BLOCKED 警告横幅
+   curl -X POST http://127.0.0.1:4002/admin/config \
+     -H 'Content-Type: application/json' \
+     -d '{"scenario":"default","auditMode":"500"}'
+
+   # 模拟坏 JSON + 未知工具后恢复结束 -> 在 Agent 运行详情查看 rawResponse
+   curl -X POST http://127.0.0.1:4002/admin/config \
+     -H 'Content-Type: application/json' \
+     -d '{"scenario":"s6_bad_json_and_unknown_tool","auditMode":"pass"}'
+
+   # 恢复默认行为
+   curl -X POST http://127.0.0.1:4002/admin/config \
+     -H 'Content-Type: application/json' \
+     -d '{"scenario":"default","auditMode":"pass"}'
+   ```
+5. **定时序列预检与运行**：切换到 **定时序列**，留空部分变量点击 **预检并预览** 可看到 `UNRESOLVED_PLACEHOLDER` 的具体 `stepIndex` 与 `key`；补齐变量（可在 `stepVars` 中覆盖某步变量）后再次预检，弹窗展示每步最终取值与来源（`default` / `step:<index>`），确认启动即可实时观察各步发送进度。
+
+---
+
+## 五、 切换至真实 LLM Agent 服务（C2 选做）
+
+`services/llm-agent` 实现了与 2.2 完全相同的 `POST /agent/turn` 与 `POST /agent/audit` 协议：
+
 ```bash
-# 使用 Anthropic Claude 或 Google Gemini（任选其一）
+# 方式 A：Anthropic Claude
 LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-ant-... npm run dev:llm-agent
-# 或
+
+# 方式 B：Google Gemini
 LLM_PROVIDER=gemini GEMINI_API_KEY=... npm run dev:llm-agent
 
-# 启动后端时指向真实 LLM Agent 服务即可无缝切换
+# 后端只需将 AGENT_URL 指向 4003 即可无缝切换
 AGENT_URL=http://127.0.0.1:4003 npm run dev:backend
 ```
 
 ---
 
-## 运行自动化测试
+## 六、 自动化测试
 
-确保 PostgreSQL 已启动（`npm run db:up`）且代码已编译（`npm run build`）：
+确保 PostgreSQL 已启动（`npm run db:up`）且已构建（`npm run build`）：
 
-### 后端集成测试（真实 PostgreSQL + Mock Gateway + Mock Agent）
+### 1. 后端集成测试（真实 PostgreSQL 16 + Mock Gateway + Mock Agent）
 ```bash
 npm run test:backend
 ```
-测试覆盖：
-- **A0 / B3**：迁移幂等、Schema 落后拒绝启动、统一错误结构、`viewer` 403、Refresh Token 轮换、重用检测整会话立即失效、Logout 立即失效。
-- **A1**：状态转移矩阵、并发 `CAS_CONFLICT`、终态原子副作用（移出群成员、取消排队消息 `ACCOUNT_TERMINAL`、跳过序列步、推 `account_terminal`）。
-- **A2 / A3 / B2 / S1–S4**：`accepted → sent`、重复 SSE 去重、己方消息回流不触发 Agent、`429 RATE_LIMITED` 冷却与自动恢复、`504 NETWORK_TIMEOUT` 查证与单次重发、`INVITE_NOT_READY` / `INVITE_EXPIRED` / `NOT_MEMBER_YET`（promote ≤ 2 次）、SSE 落库异常不断流并推 `inconsistency`、`leave-all` 非群主失败保护群主不退群。
-- **A4 / B4**：复合游标 `(sent_at, id)` 分页在并发写入下无重复无遗漏、WS `sinceSeq` 断线补发。
-- **A5 / S5–S6**：Agent 工具协议校验、`send_message` 504 补落地 + 同 `idempotency_key` 重试不重发不重审、坏 JSON / 未知工具容错、连续 3 次协议错误终止、审计 3 次失败进入 `blocked` (`audit_blocked`)、`kick_user` 策略校验 (`POLICY_DENIED`)。
-- **B1 / S7–S8**：序列预检 `422 UNRESOLVED_PLACEHOLDER (stepIndex, key)`、`vars` / `stepVars` 继承与 `varSources` 溯源、并发启动 `201 + 409 SEQUENCE_ALREADY_RUNNING`。
-- **重启恢复与联动**：停机期间网关事件补拉、Agent 运行中断后以原 `runId` 恢复完成且不重发、序列重启后仅重排最早过期步、`GROUP_WRITE_FORBIDDEN` 标记群 `unreachable` 并停止序列。
-- **C1**：媒体文件下载落地 `localFilePath` 与超期安全清理（清理后不留悬空路径）。
+包含 3 个测试套件共 **15 项集成测试**：
+- `backend/tests/platform.integration.test.ts`（10 项）：覆盖 A0、A1、A2、A3、A4、A5、B1、B2、B3、B4、S1–S8 与 C1。
+- `backend/tests/restart.integration.test.ts`（2 项）：覆盖进程停机事件补拉、Agent 运行中重启以原 `runId` 恢复不重发、序列重启单步重排与 `GROUP_WRITE_FORBIDDEN` 联动终止。
+- `backend/tests/edge-cases.integration.test.ts`（3 项）：覆盖 `504` + `by-client-id` `503` 恢复、Agent `DUPLICATE_TOOL_USE_ID` / `INVALID_INPUT` / `huge_limit` / `autoKickEnabled=true` / `infinite_loop` / `TURN_TIMEOUT`、序列 `rate_limited` 顺延与缺号跳过。
 
-### Playwright 端到端测试（C3）
+### 2. Playwright 端到端测试（C3）
 ```bash
 # 首次运行需安装 Chromium
 npx playwright install chromium
 
-# 自动启动模拟网关、模拟 Agent、后端与前端并执行端到端测试
+# 运行全部 5 项端到端测试（自动拉起网关、Agent、后端与前端）
 npm run test:e2e
 ```
+覆盖：
+1. `viewer` 登录只读权限隔离（无写操作按钮）
+2. `admin` 登录 → 进群 → 实时接收消息 → 查看 Agent 运行步骤详情
+3. 定时序列预检失败（显示 `stepIndex` 与 `key`）→ 补齐变量预检弹窗（展示 `varSources`）→ 启动运行
+4. B3 并发 401 自动续期（单飞断言 `/api/auth/refresh` 仅发出 1 次）
+5. A4 并发写入下的“加载更早”稳定分页 + B4 模拟网络断线重连 3 秒内自动补齐且无重复
 
 ---
 
-## 核心设计与取舍说明
+## 七、 目录结构与核心设计
 
-1. **崩溃重启一致性（总则）**：
-   - 出站消息采用 **Write-Ahead 持久化**：调用网关前先以 `queued` 落库，发送前标记 `dispatch_state = 'in_flight'`；若在请求发出后崩溃，重启时归入 `unknown` 并通过 `by-client-id` 查证（等待超过网关 2 秒收敛期后才允许唯一一次重发），杜绝网关已发而库无记录或重复发送。
-   - Agent 每次工具调用通过 `agent_tool_executions` 与 `agent_idempotency_keys` 做状态检查点；运行中重启可沿用原 `runId` 与 `messages_history` 恢复，已进入 `executing` 的 `send_message` / `kick_user` 走状态查证而非重放。
-   - 账号终态及其全部副作用（清退群成员、取消排队发送、跳过序列步、写 `ws_events`）全部在同一 PostgreSQL 事务中提交，提交后再广播 WS 事件，保证原子性与事件不超前。
-2. **多实例安全**：
-   - 同一群同时至多一个 `running` 的 Agent run 与序列运行均由 PostgreSQL 部分唯一索引（`WHERE status = 'running'`）在数据库层硬约束，避免内存锁在多实例下的竞态。
-3. **前端体验与容错**：
-   - API 客户端实现并发 401 **单飞 Refresh**（共享同一个 `inFlightRefresh` Promise，多个并发请求仅发一次 `/api/auth/refresh`）。
-   - WS 客户端持久化 `lastSeq`，断线自动重连并携带 `sinceSeq` 补齐事件，前端按 `seq` 去重。
+```text
+group-relay/
+├── docker-compose.yml            # PostgreSQL 16
+├── package.json                  # npm workspaces 根脚本
+├── .env.example                  # 环境变量示例
+├── packages/shared/              # 共享类型、账号转移矩阵、Agent 工具 Schema
+├── services/
+│   ├── mock-gateway/             # 2.1 模拟消息网关（HTTP + SSE + 故障注入）
+│   ├── mock-agent/               # 2.2 模拟 Agent 服务（工具协议 + 审计 + 场景控制）
+│   └── llm-agent/                # C2 真实 LLM Agent 服务（Claude / Gemini）
+├── backend/
+│   ├── src/
+│   │   ├── db/                   # 幂等迁移、Schema 版本启动门禁、Seed
+│   │   ├── auth/                 # 15m JWT + HttpOnly Refresh 轮换与重用吊销 + RBAC
+│   │   ├── accounts/             # 状态转移矩阵、CAS、终态原子副作用、限流自动恢复
+│   │   ├── gateway/              # 网关客户端与持久化游标 SSE 消费者（含 DB 失败容错与重启重放）
+│   │   ├── messages/             # Write-Ahead 出站队列、504 恢复、游标分页、C1 媒体下载/预览/清理
+│   │   ├── groups/               # 建群异步任务与 leave-all 生命周期任务
+│   │   ├── agent/                # Agent 运行器（PG 单活锁、租约心跳、待处理合并、审计重试、幂等、重启恢复）
+│   │   ├── sequences/            # 序列预检、变量继承溯源、并发互斥、延迟排期与重启单步重排
+│   │   └── ws/                   # WS 认证握手、全局单调 seq 推送与 sinceSeq 断线补发
+│   └── tests/                    # 15 项真实 PG 集成测试
+└── frontend/
+    ├── src/                      # React 18 控制台（5 个核心页面 + 单飞 401 续期 + WS 断线补齐）
+    └── e2e/                      # 5 项 Playwright E2E 测试
+```

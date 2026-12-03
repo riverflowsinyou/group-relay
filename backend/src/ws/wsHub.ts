@@ -15,7 +15,6 @@ interface AuthenticatedSocket {
 export class WsHub {
   private wss: WebSocketServer | null = null;
   private clients = new Set<AuthenticatedSocket>();
-  private fallbackSeq = 0;
 
   constructor(
     private readonly pool: pg.Pool,
@@ -117,16 +116,16 @@ export class WsHub {
       this.broadcast(frame);
       return frame;
     } catch (err) {
-      // Fallback broadcast if DB itself is failing (e.g. for inconsistency alert)
-      this.fallbackSeq = Math.max(this.fallbackSeq + 1, Date.now());
-      const frame: WsEventFrame<Record<string, unknown>> = {
-        seq: this.fallbackSeq,
-        type,
-        payload,
-      };
-      this.broadcast(frame);
-      console.error('[wsHub] DB insert failed, broadcasted with fallback seq:', err);
-      return frame;
+      // DB itself is failing: push a transient frame (seq = null) that does NOT advance
+      // any client's seq cursor, so later replay via sinceSeq is unaffected.
+      const raw = JSON.stringify({ seq: null, transient: true, type, payload });
+      for (const client of this.clients) {
+        if (client.authenticated && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(raw);
+        }
+      }
+      console.error('[wsHub] DB insert failed, broadcasted transient frame:', err);
+      return { seq: -1, type, payload };
     }
   }
 

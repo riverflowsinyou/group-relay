@@ -96,7 +96,7 @@ export class AccountService {
     if (!existing) {
       throw new ApiError(404, 'ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
     }
-    if (!isAllowedAccountTransition(existing.status, 'online')) {
+    if (existing.status !== 'idle' && existing.status !== 'disconnected') {
       throw new ApiError(
         409,
         'ILLEGAL_TRANSITION',
@@ -104,23 +104,7 @@ export class AccountService {
       );
     }
 
-    let platformUserId: string;
-    try {
-      const resp = await this.gateway.connectAccount(accountId);
-      platformUserId = resp.platformUserId;
-    } catch (err) {
-      if (err instanceof GatewayHttpError) {
-        if (err.code === 'ACCOUNT_SUSPENDED') {
-          await this.enterTerminalState(accountId, 'suspended');
-          throw new ApiError(409, 'ACCOUNT_SUSPENDED', 'Account is suspended by gateway');
-        }
-        if (err.code === 'SESSION_EXPIRED') {
-          await this.enterTerminalState(accountId, 'session_expired');
-          throw new ApiError(409, 'SESSION_EXPIRED', 'Account session has expired');
-        }
-      }
-      throw err;
-    }
+    const platformUserId = await this.gatewayConnectOrTerminal(accountId);
 
     const events: WsEventFrame[] = [];
     await withTransaction(this.pool, async (client) => {
@@ -132,7 +116,7 @@ export class AccountService {
       if (!current) {
         throw new ApiError(404, 'ACCOUNT_NOT_FOUND', `Account ${accountId} not found`);
       }
-      if (!isAllowedAccountTransition(current.status, 'online')) {
+      if (current.status !== existing.status) {
         throw new ApiError(409, 'CAS_CONFLICT', `Account status changed to ${current.status}`);
       }
       await client.query(
@@ -153,6 +137,25 @@ export class AccountService {
     this.wsHub.broadcastAll(events);
     this.notifyAccountOnline(accountId);
     return { status: 'online', platformUserId };
+  }
+
+  private async gatewayConnectOrTerminal(accountId: string): Promise<string> {
+    try {
+      const resp = await this.gateway.connectAccount(accountId);
+      return resp.platformUserId;
+    } catch (err) {
+      if (err instanceof GatewayHttpError) {
+        if (err.code === 'ACCOUNT_SUSPENDED') {
+          await this.enterTerminalState(accountId, 'suspended');
+          throw new ApiError(409, 'ACCOUNT_SUSPENDED', 'Account is suspended by gateway');
+        }
+        if (err.code === 'SESSION_EXPIRED') {
+          await this.enterTerminalState(accountId, 'session_expired');
+          throw new ApiError(409, 'SESSION_EXPIRED', 'Account session has expired');
+        }
+      }
+      throw err;
+    }
   }
 
   /**
@@ -196,6 +199,23 @@ export class AccountService {
       );
     }
 
+    // Marking idle/disconnected -> online means the account must really be connected on the gateway
+    let connectedPlatformUserId: string | null = null;
+    if (toStatus === 'online' && (fromStatus === 'idle' || fromStatus === 'disconnected')) {
+      const pre = await this.pool.query<{ status: AccountStatus }>(
+        'SELECT status FROM accounts WHERE id = $1',
+        [accountId]
+      );
+      if (pre.rows[0]?.status !== fromStatus) {
+        throw new ApiError(
+          409,
+          'CAS_CONFLICT',
+          `Expected account status ${fromStatus}, but actual status is ${pre.rows[0]?.status}`
+        );
+      }
+      connectedPlatformUserId = await this.gatewayConnectOrTerminal(accountId);
+    }
+
     // Perform atomic CAS in PostgreSQL
     const events: WsEventFrame[] = [];
     await withTransaction(this.pool, async (client) => {
@@ -224,13 +244,19 @@ export class AccountService {
         );
         events.push(...termEvents);
       } else {
+        // rate_limited -> online (manual) keeps rate_limited_until so the dispatcher still
+        // respects the gateway cooldown (sending during it would reset the gateway timer).
         await client.query(
           `UPDATE accounts
            SET status = $2,
-               rate_limited_until = CASE WHEN $2 = 'rate_limited' THEN rate_limited_until ELSE NULL END,
+               platform_user_id = COALESCE($3, platform_user_id),
+               rate_limited_until = CASE
+                 WHEN $2 = 'rate_limited' THEN rate_limited_until
+                 WHEN $2 = 'online' AND status = 'rate_limited' THEN rate_limited_until
+                 ELSE NULL END,
                updated_at = NOW()
            WHERE id = $1`,
-          [accountId, toStatus]
+          [accountId, toStatus, connectedPlatformUserId]
         );
         events.push(
           await this.wsHub.insertEventInTx(client, 'account_status_changed', {
@@ -362,16 +388,27 @@ export class AccountService {
     await client.query('DELETE FROM group_members WHERE account_id = $1', [accountId]);
 
     // 3. Cancel all queued outbound messages for this account
-    const cancelledMsgs = await client.query<{ client_msg_id: string | null }>(
+    const cancelledMsgs = await client.query<{ client_msg_id: string | null; group_id: string }>(
       `UPDATE messages
        SET delivery_status = 'cancelled',
            fail_code = 'ACCOUNT_TERMINAL',
            dispatch_state = 'done',
            updated_at = NOW()
        WHERE account_id = $1 AND delivery_status = 'queued'
-       RETURNING client_msg_id`,
+       RETURNING client_msg_id, group_id`,
       [accountId]
     );
+    for (const m of cancelledMsgs.rows) {
+      events.push(
+        await this.wsHub.insertEventInTx(client, 'message', {
+          groupId: m.group_id,
+          msgId: null,
+          isOwn: true,
+          clientMsgId: m.client_msg_id,
+          deliveryStatus: 'cancelled',
+        })
+      );
+    }
 
     // 4. Mark corresponding sequence steps as skipped and advance schedule
     const cancelledClientIds = cancelledMsgs.rows

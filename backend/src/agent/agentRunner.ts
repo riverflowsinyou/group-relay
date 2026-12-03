@@ -21,6 +21,8 @@ const MAX_RAW_RESPONSE_BYTES = 2048;
 const MAX_TOOL_RESULT_BYTES = 8192;
 const MAX_RESULT_SUMMARY_CHARS = 200;
 const SEND_WAIT_TIMEOUT_MS = 5000;
+const LEASE_SECONDS = 15;
+const LEASE_HEARTBEAT_MS = 4000;
 
 interface AgentContentBlock {
   type: string;
@@ -89,6 +91,9 @@ function sleep(ms: number): Promise<void> {
 
 export class AgentRunner {
   private activeRunIds = new Set<string>();
+  private runLoopPromises = new Map<string, Promise<void>>();
+  private turnAbortControllers = new Set<AbortController>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private stopped = false;
   private workerId = `worker_${crypto.randomBytes(4).toString('hex')}`;
   private leaseCheckTimer: NodeJS.Timeout | null = null;
@@ -125,9 +130,22 @@ export class AgentRunner {
         void this.resumeInterruptedRuns().catch(() => {});
       }
     }, 2000);
+
+    // Heartbeat: keep leases of runs this worker is executing alive
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopped || this.activeRunIds.size === 0) return;
+      void this.pool
+        .query(
+          `UPDATE agent_runs
+           SET lease_expires_at = NOW() + ($3 || ' seconds')::interval
+           WHERE id = ANY($1::uuid[]) AND worker_id = $2 AND status = 'running'`,
+          [Array.from(this.activeRunIds), this.workerId, String(LEASE_SECONDS)]
+        )
+        .catch(() => {});
+    }, LEASE_HEARTBEAT_MS);
   }
 
-  public stop(): void {
+  public async stop(): Promise<void> {
     this.stopped = true;
     if (this.unsubInbound) {
       this.unsubInbound();
@@ -136,6 +154,26 @@ export class AgentRunner {
     if (this.leaseCheckTimer) {
       clearInterval(this.leaseCheckTimer);
       this.leaseCheckTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    // Abort in-flight /agent/turn calls (late responses are discarded anyway), wait for loops to exit
+    for (const c of this.turnAbortControllers) c.abort();
+    const loops = Array.from(this.runLoopPromises.values());
+    if (loops.length > 0) {
+      await Promise.race([Promise.allSettled(loops), sleep(7000)]);
+    }
+    // Release leases so a restarted / other instance can resume immediately
+    try {
+      await this.pool.query(
+        `UPDATE agent_runs SET worker_id = NULL, lease_expires_at = NULL
+         WHERE worker_id = $1 AND status = 'running'`,
+        [this.workerId]
+      );
+    } catch {
+      // pool may already be closing
     }
   }
 
@@ -235,20 +273,7 @@ export class AgentRunner {
    * A5.1: Enqueue non-own message as pending trigger and attempt to start a run if none is active.
    */
   public async onNewExternalMessage(msg: InboundNonOwnMessage): Promise<void> {
-    const groupRes = await this.pool.query<{ status: string; agent_enabled: boolean }>(
-      'SELECT status, agent_enabled FROM groups WHERE id = $1',
-      [msg.groupId]
-    );
-    const group = groupRes.rows[0];
-    if (!group || group.status !== 'active' || !group.agent_enabled) return;
-
-    await this.pool.query(
-      `INSERT INTO agent_pending_triggers (group_id, msg_id, sender_platform_user_id, text, sent_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (group_id, msg_id) DO NOTHING`,
-      [msg.groupId, msg.msgId, msg.senderPlatformUserId, msg.text, msg.sentAt]
-    );
-
+    // The pending trigger row was already written atomically with the message (MessageService).
     await this.tryStartPendingRunForGroup(msg.groupId);
   }
 
@@ -334,7 +359,7 @@ export class AgentRunner {
           `INSERT INTO agent_runs (
              id, group_id, status, trigger_messages, messages_history,
              worker_id, lease_expires_at
-           ) VALUES ($1, $2, 'running', $3::jsonb, $4::jsonb, $5, NOW() + interval '30 seconds')`,
+           ) VALUES ($1, $2, 'running', $3::jsonb, $4::jsonb, $5, NOW() + interval '15 seconds')`,
           [runId, groupId, JSON.stringify(triggerMessages), JSON.stringify(initialMessages), this.workerId]
         );
 
@@ -369,24 +394,23 @@ export class AgentRunner {
   }
 
   private async resumeInterruptedRuns(): Promise<void> {
-    // 1. Claim running runs owned by no one or with expired lease (or from crashed previous process)
+    // 1. Claim running runs whose lease is free or expired (owner crashed / released on shutdown).
+    //    A run with a live lease held by another instance is NEVER taken over.
     const runs = await this.pool.query<{ id: string }>(
       `SELECT id FROM agent_runs
        WHERE status = 'running'
-         AND (worker_id IS NULL OR worker_id <> $1)
-         AND (lease_expires_at IS NULL OR lease_expires_at < NOW() OR worker_id <> $1)`,
-      [this.workerId]
+         AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`
     );
 
     for (const r of runs.rows) {
       if (this.activeRunIds.has(r.id)) continue;
       const claimed = await this.pool.query(
         `UPDATE agent_runs
-         SET worker_id = $2, lease_expires_at = NOW() + interval '30 seconds', updated_at = NOW()
+         SET worker_id = $2, lease_expires_at = NOW() + ($3 || ' seconds')::interval, updated_at = NOW()
          WHERE id = $1 AND status = 'running'
-           AND (lease_expires_at IS NULL OR lease_expires_at < NOW() OR worker_id IS NULL OR worker_id <> $2)
+           AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
          RETURNING id`,
-        [r.id, this.workerId]
+        [r.id, this.workerId, String(LEASE_SECONDS)]
       );
       if (claimed.rows.length > 0) {
         this.launchRunLoop(r.id);
@@ -411,13 +435,15 @@ export class AgentRunner {
   private launchRunLoop(runId: string): void {
     if (this.activeRunIds.has(runId)) return;
     this.activeRunIds.add(runId);
-    void this.executeRun(runId)
+    const p = this.executeRun(runId)
       .catch((err) => {
-        console.error(`[agentRunner] executeRun(${runId}) unexpected error:`, err);
+        if (!this.stopped) console.error(`[agentRunner] executeRun(${runId}) unexpected error:`, err);
       })
       .finally(() => {
         this.activeRunIds.delete(runId);
+        this.runLoopPromises.delete(runId);
       });
+    this.runLoopPromises.set(runId, p);
   }
 
   private async finishRun(
@@ -490,11 +516,13 @@ export class AgentRunner {
       const run = runRes.rows[0];
       if (!run || run.status !== 'running') return;
 
-      // Renew worker lease
-      await this.pool.query(
-        `UPDATE agent_runs SET lease_expires_at = NOW() + interval '30 seconds' WHERE id = $1`,
-        [runId]
+      // Renew worker lease; if another worker owns it now, stop executing
+      const leaseRes = await this.pool.query(
+        `UPDATE agent_runs SET lease_expires_at = NOW() + ($3 || ' seconds')::interval
+         WHERE id = $1 AND worker_id = $2 RETURNING id`,
+        [runId, this.workerId, String(LEASE_SECONDS)]
       );
+      if (leaseRes.rows.length === 0) return;
 
       // Check external cancellation (A5.10)
       if (run.cancel_requested || run.group_status !== 'active' || !run.agent_enabled) {
@@ -1081,6 +1109,7 @@ export class AgentRunner {
     timeoutMs: number
   ): Promise<{ kind: 'timeout' } | { kind: 'response'; status: number; rawText: string }> {
     const controller = new AbortController();
+    this.turnAbortControllers.add(controller);
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const resp = await fetch(`${this.agentUrl}/agent/turn`, {
@@ -1106,6 +1135,7 @@ export class AgentRunner {
       };
     } finally {
       clearTimeout(timer);
+      this.turnAbortControllers.delete(controller);
     }
   }
 
@@ -1406,19 +1436,45 @@ export class AgentRunner {
         };
       });
 
+      // A5.11: Detect consecutive identical get_recent_messages calls and nudge the model to converge
+      const prevStepsRes = await this.pool.query<{
+        name: string | null;
+        input: Record<string, unknown> | null;
+      }>(
+        `SELECT name, input FROM agent_run_steps
+         WHERE run_id = $1 AND id <> $2
+         ORDER BY step_index DESC, id DESC
+         LIMIT 2`,
+        [params.runId, params.stepId]
+      );
+      const repeatedIdentical =
+        prevStepsRes.rows.length === 2 &&
+        prevStepsRes.rows.every(
+          (s) =>
+            s.name === 'get_recent_messages' &&
+            Number(s.input?.limit) === rawLimit
+        );
+
+      const payload: Record<string, unknown> = { messages: asc, truncated };
+      if (repeatedIdentical) {
+        payload.note =
+          'Repeated identical get_recent_messages call detected. Please take action or call finish.';
+      }
+
       // Enforce 8KB max tool_result content
       while (
         asc.length > 0 &&
-        Buffer.byteLength(JSON.stringify({ messages: asc, truncated }), 'utf8') > MAX_TOOL_RESULT_BYTES
+        Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_TOOL_RESULT_BYTES
       ) {
         asc.shift();
         truncated = true;
+        payload.truncated = true;
       }
 
-      const contentJson = JSON.stringify({ messages: asc, truncated });
+      const contentJson = JSON.stringify(payload);
       return {
         contentJson,
-        resultSummary: `Returned ${asc.length} recent message(s)${truncated ? ' (truncated)' : ''}`,
+        resultSummary: `Returned ${asc.length} recent message(s)${truncated ? ' (truncated)' : ''}${repeatedIdentical ? ' [repeat-hint]' : ''}`,
         isError: false,
       };
     }

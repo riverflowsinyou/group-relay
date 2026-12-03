@@ -1,4 +1,6 @@
 import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs/promises';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
@@ -318,6 +320,26 @@ export async function createBackendRuntime(
     })
   );
 
+  // Downloaded media files (C1)
+  app.get(
+    '/api/media/:groupId/:filename',
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      const groupId = path.basename(paramStr(req, 'groupId'));
+      const filename = path.basename(paramStr(req, 'filename'));
+      const fullPath = path.resolve(config.mediaDir, groupId, filename);
+      if (!fullPath.startsWith(path.resolve(config.mediaDir) + path.sep)) {
+        throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid media path');
+      }
+      try {
+        await fs.access(fullPath);
+      } catch {
+        throw new ApiError(404, 'MEDIA_NOT_FOUND', 'Media file not found');
+      }
+      res.sendFile(fullPath);
+    })
+  );
+
   // Agent Runs (A5)
   app.get(
     '/api/agent-runs/:id',
@@ -431,7 +453,7 @@ export async function createBackendRuntime(
   };
 
   const stop = async (): Promise<void> => {
-    agentRunner.stop();
+    await agentRunner.stop();
     sequenceService.stop();
     sseConsumer.stop();
     messageService.stop();

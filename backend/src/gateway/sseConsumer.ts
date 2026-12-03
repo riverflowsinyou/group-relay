@@ -51,6 +51,9 @@ export class GatewaySseConsumer {
   public start(): void {
     if (this.abortController) return;
     this.stopped = false;
+    void this.loadPersistedFailedEvents().catch((err) => {
+      console.error('[sseConsumer] failed loading persisted failed events:', err);
+    });
     void this.connectLoop();
     this.retryFailedTimer = setInterval(() => {
       if (!this.stopped) {
@@ -237,6 +240,44 @@ export class GatewaySseConsumer {
     }
   }
 
+  /**
+   * After a restart, re-queue events whose processing previously failed so their content is never lost:
+   * 1) unresolved rows in failed_gateway_events, 2) the local JSONL dead-letter file (written even when DB is down).
+   */
+  private async loadPersistedFailedEvents(): Promise<void> {
+    const seen = new Set(this.inMemoryFallbackQueue.map((e) => e.eventId));
+    try {
+      const res = await this.pool.query<{ payload: ParsedGatewayEvent }>(
+        'SELECT payload FROM failed_gateway_events WHERE resolved = FALSE ORDER BY event_id ASC'
+      );
+      for (const r of res.rows) {
+        if (!seen.has(r.payload.eventId)) {
+          seen.add(r.payload.eventId);
+          this.inMemoryFallbackQueue.push(r.payload);
+        }
+      }
+    } catch {
+      // DB unavailable: fall back to disk file below
+    }
+    try {
+      const raw = await fs.readFile(path.join(this.dataDir, 'failed-gateway-events.jsonl'), 'utf8');
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line) as { event?: ParsedGatewayEvent };
+          if (rec.event && typeof rec.event.eventId === 'number' && !seen.has(rec.event.eventId)) {
+            seen.add(rec.event.eventId);
+            this.inMemoryFallbackQueue.push(rec.event);
+          }
+        } catch {
+          // skip malformed line
+        }
+      }
+    } catch {
+      // no local DLQ file
+    }
+  }
+
   private async retryFailedEvents(): Promise<void> {
     if (this.inMemoryFallbackQueue.length === 0) return;
     const pending = this.inMemoryFallbackQueue.splice(0, this.inMemoryFallbackQueue.length);
@@ -246,7 +287,13 @@ export class GatewaySseConsumer {
           'SELECT event_id FROM processed_gateway_events WHERE event_id = $1',
           [evt.eventId]
         );
-        if (existing.rows.length > 0) continue;
+        if (existing.rows.length > 0) {
+          await this.pool.query(
+            'UPDATE failed_gateway_events SET resolved = TRUE WHERE event_id = $1',
+            [evt.eventId]
+          );
+          continue;
+        }
         await this.dispatchEvent(evt);
         await this.pool.query(
           `INSERT INTO processed_gateway_events (event_id, event_type)

@@ -96,6 +96,18 @@ export class MessageService {
   }
 
   private emitStatusChange(evt: MessageStatusChangeEvent): void {
+    // Live timeline: push a `message` WS event for every persisted own-message status change
+    if (evt.deliveryStatus !== 'sent') {
+      void this.wsHub
+        .publish('message', {
+          groupId: evt.groupId,
+          msgId: evt.msgId,
+          isOwn: true,
+          clientMsgId: evt.clientMsgId,
+          deliveryStatus: evt.deliveryStatus,
+        })
+        .catch(() => {});
+    }
     for (const cb of this.statusListeners) {
       try {
         cb(evt);
@@ -236,6 +248,14 @@ export class MessageService {
       [params.groupId, clientMsgId, params.accountId, senderPlatformUserId, params.text]
     );
 
+    await this.wsHub.publish('message', {
+      groupId: params.groupId,
+      msgId: null,
+      isOwn: true,
+      clientMsgId,
+      deliveryStatus: 'queued',
+    });
+
     if (acc.status === 'online') {
       this.kickAccountDispatcher(params.accountId);
     }
@@ -301,9 +321,13 @@ export class MessageService {
     if (this.stopped) return;
     if (this.activeAccountLoops.has(accountId)) return;
     this.activeAccountLoops.add(accountId);
-    void this.runAccountDispatchLoop(accountId).finally(() => {
-      this.activeAccountLoops.delete(accountId);
-    });
+    void this.runAccountDispatchLoop(accountId)
+      .catch((err) => {
+        if (!this.stopped) console.error(`[messageService] dispatch loop error (${accountId}):`, err);
+      })
+      .finally(() => {
+        this.activeAccountLoops.delete(accountId);
+      });
   }
 
   private async kickAllQueuedAccounts(): Promise<void> {
@@ -444,7 +468,7 @@ export class MessageService {
                WHERE client_msg_id = $1 AND delivery_status = 'queued'`,
               [msg.client_msg_id]
             );
-            void this.reconcileSingleUnknown(msg.client_msg_id);
+            void this.reconcileSingleUnknown(msg.client_msg_id).catch(() => {});
             continue;
           }
 
@@ -516,7 +540,7 @@ export class MessageService {
       `SELECT client_msg_id FROM messages WHERE delivery_status = 'unknown' AND client_msg_id IS NOT NULL`
     );
     for (const r of res.rows) {
-      void this.reconcileSingleUnknown(r.client_msg_id);
+      void this.reconcileSingleUnknown(r.client_msg_id).catch(() => {});
     }
   }
 
@@ -570,7 +594,7 @@ export class MessageService {
         // Retry ONCE with the SAME clientMsgId
         const claimed = await this.pool.query(
           `UPDATE messages
-           SET retry_count = 1, send_attempted_at = NOW(), updated_at = NOW()
+           SET retry_count = 1, send_attempted_at = NOW(), unknown_since = NOW(), updated_at = NOW()
            WHERE client_msg_id = $1 AND delivery_status = 'unknown' AND retry_count = 0
            RETURNING id`,
           [clientMsgId]
@@ -763,8 +787,13 @@ export class MessageService {
     sentAt: string;
     mediaUrl?: string;
   }): Promise<void> {
-    const groupRes = await this.pool.query<{ id: string; gateway_group_id: string }>(
-      'SELECT id, gateway_group_id FROM groups WHERE gateway_group_id = $1',
+    const groupRes = await this.pool.query<{
+      id: string;
+      gateway_group_id: string;
+      status: string;
+      agent_enabled: boolean;
+    }>(
+      'SELECT id, gateway_group_id, status, agent_enabled FROM groups WHERE gateway_group_id = $1',
       [evt.groupId]
     );
     const group = groupRes.rows[0];
@@ -860,6 +889,16 @@ export class MessageService {
       if (ins.rows.length > 0) {
         insertedNonOwn = true;
         if (evt.mediaUrl) messageRowIdForMedia = ins.rows[0].id;
+        // A5.1: record the agent trigger in the SAME transaction as the message so a crash
+        // between the two can never lose (or duplicate) a trigger.
+        if (group.status === 'active' && group.agent_enabled) {
+          await client.query(
+            `INSERT INTO agent_pending_triggers (group_id, msg_id, sender_platform_user_id, text, sent_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (group_id, msg_id) DO NOTHING`,
+            [group.id, evt.msgId, evt.senderPlatformUserId, evt.text, evt.sentAt]
+          );
+        }
         events.push(
           await this.wsHub.insertEventInTx(client, 'message', {
             groupId: group.id,
@@ -934,12 +973,27 @@ export class MessageService {
       );
 
       // Fail remaining queued messages for this unreachable group
-      await client.query(
+      const failedRows = await client.query<{ client_msg_id: string | null }>(
         `UPDATE messages
          SET delivery_status = 'failed', fail_code = 'GROUP_UNREACHABLE', dispatch_state = 'done', updated_at = NOW()
-         WHERE group_id = $1 AND delivery_status = 'queued'`,
+         WHERE group_id = $1 AND delivery_status = 'queued'
+         RETURNING client_msg_id`,
         [groupId]
       );
+      for (const r of failedRows.rows) {
+        events.push(
+          await this.wsHub.insertEventInTx(client, 'message', {
+            groupId,
+            msgId: null,
+            isOwn: true,
+            clientMsgId: r.client_msg_id,
+            deliveryStatus: 'failed',
+          })
+        );
+      }
+
+      // Pending agent triggers are dropped: agent no longer fires for an unreachable group
+      await client.query('DELETE FROM agent_pending_triggers WHERE group_id = $1', [groupId]);
     });
 
     this.wsHub.broadcastAll(events);

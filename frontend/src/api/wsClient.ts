@@ -101,6 +101,13 @@ export class RealtimeWsClient {
           return;
         }
 
+        if (data.transient === true && typeof data.type === 'string') {
+          // Transient frame (server DB unavailable): deliver but never track seq
+          const frame = { ...data, seq: -Date.now() } as unknown as WsEventFrame<Record<string, unknown>>;
+          for (const cb of this.listeners) cb(frame);
+          return;
+        }
+
         if (typeof data.seq === 'number' && typeof data.type === 'string') {
           if (this.seenSeqs.has(data.seq)) return;
           this.seenSeqs.add(data.seq);
