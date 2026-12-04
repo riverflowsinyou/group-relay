@@ -1,6 +1,6 @@
 # 日志监控、链路追踪与全量测试用例说明
 
-本文档说明 **Group Relay** 在可观测性（日志、跨服务链路追踪、死信自愈、实时告警）上的实现机制、生产级监控指标设计，以及项目内置的全部 **36 项自动化与可视化测试用例**。
+本文档说明 **Group Relay** 在可观测性（日志、跨服务链路追踪、死信自愈、实时告警）上的实现机制、生产级监控指标设计，以及项目内置的全部 **53 项自动化与可视化测试用例**。
 
 ---
 
@@ -53,9 +53,26 @@
 
 ---
 
-## 2. 全量测试用例清单（共 36 项）
+## 2. 全量测试用例清单（共 53 项）
 
-### 2.1 后端真实 PostgreSQL 集成测试（`npm run test:backend`，共 16 项）
+### 2.0 后端纯单元测试（`backend/tests/unit.test.ts`，共 12 项，无 DB 依赖毫秒级执行）
+
+| # | 测试用例 | 覆盖需求点 | 核心验证断言 |
+|---|---|---|---|
+| U1 | `matches every single cell of the exam A1 matrix` | A1 | 穷举验证 6×6 = 36 组账号状态转移组合（含全部 6 组自转移禁用） |
+| U2 | `identifies terminal statuses accurately` | A1 | 精确区分 `suspended` / `session_expired` 终态与其余 4 种非终态 |
+| U3 | `defines exactly the 4 required tools with JSON Schema required covering all properties` | 2.2 | 验证 4 个固定工具名、合法 JSON Schema 且 `required` 覆盖全部入参 |
+| U4 | `parses valid end_turn and tool_use responses` | 2.2 | 校验合法 `end_turn` 与 `tool_use` 块解析 |
+| U5 | `rejects all abnormal / malformed / mismatched agent turn responses as BAD_JSON` | 2.2, A5.3 | 覆盖非 2xx、非 JSON、Markdown 代码围栏、前后夹杂文字、数组/字面量、缺 `stop_reason`、0 块/2 块、块类型不匹配、空 `id` 等全部异常 |
+| U6 | `validates tool names and schemas strictly (UNKNOWN_TOOL / INVALID_INPUT)` | 2.2, A5.3 | 覆盖未知工具、缺必填字段、多余未知字段、`limit <= 0` / `NaN` / 字符串、空字符串参数及 `limit: 100000` 放行 |
+| U7 | `enforces UTF-8 2KB rawResponse cap, 200-char summary cap, and 8KB tool_result cap` | A5.9, 2.3 | 多字节中文 UTF-8 截断不破坏代理对、2KB / 200 字 / 8KB 上限与 `truncated: true` |
+| U8 | `sorts steps by index, handles vars/stepVars empty strings, and tracks originating varSources` | B1 | 乱序步骤排序、`vars` `""` 视为未提供、`stepVars` `""` 不修改、多步继承保留最初 `step:N` 来源 |
+| U9 | `throws 422 UNRESOLVED_PLACEHOLDER with exact stepIndex & key` | B1, S8 | 精确抛出 `422 UNRESOLVED_PLACEHOLDER` 并附带 `stepIndex` 与 `key` |
+| U10 | `hashes and verifies passwords securely with random salts` | A0 | 随机盐 `scrypt` 哈希、错误密码拒绝与损坏哈希容错 |
+| U11 | `formats ApiError, JSON parse errors, and 500 errors with uniform error body` | A0, 2.3 | 统一 `{ error: { code, message, requestId, ...extra } }` 与 `x-request-id` 透传 |
+| U12 | `formats dates as ISO 8601 UTC strings and returns null when absent` | 2.3 | 时间字段统一 ISO 8601 UTC，无值返回 `null` |
+
+### 2.1 后端真实 PostgreSQL 集成测试（`npm run test:backend`，共 21 项集成测试 + 上述 12 项单元测试 = 33 项）
 
 #### 套件 A：`backend/tests/platform.integration.test.ts`（10 项核心功能）
 
@@ -87,6 +104,16 @@
 | 14 | `A2: 504 keeps unknown while by-client-id returns 503, then resolves within 2s after recovery` | A2 | `504` 后 `by-client-id` 持续 `503` 期间保持 `unknown` 不误重发；`503` 恢复后 2 秒内收敛为 `sent` |
 | 15 | `A5: handles duplicate_tool_use_id, invalid_input, huge_limit, end_turn_direct, slow_timeout, infinite_loop, and autoKickEnabled=true` | A5, 2.2 | 逐一验证重复 `tool_use.id`、缺必填入参、`limit=100000` 截断、`autoKickEnabled=true` 真实踢人、死循环 12 步 `budget_exhausted`、单轮慢响应超时 `TURN_TIMEOUT` |
 | 16 | `B1: sequence skips missing role with timestamp and defers rate_limited account without skipping` | B1 | 唯一匹配角色处于 `rate_limited` 时顺延等待不跳过，冷却结束后正常发出；无 `member` 账号的步骤记 `skipped`（带时间戳）并完成序列 |
+
+#### 套件 D：`backend/tests/abnormal-scenarios.integration.test.ts`（5 项全异常与边界故障场景）
+
+| # | 测试用例 | 覆盖需求点 | 核心验证断言 |
+|---|---|---|---|
+| 17 | `A1: disconnected during rate_limited stays disconnected; terminal from SSE & send skips queued sequence step and ignores duplicate terminal` | A1, B1 | 限流期间手动标记离线后到期**不自动恢复**；网关 `account_status` 重复推终态静默忽略；排队序列步随账号终态自动 `skipped` 并推进下一步；同步发送 `401 SESSION_EXPIRED` 同步进入终态 |
+| 18 | `A2: double 504 fails after single retry; SENDER_NOT_IN_GROUP/ACCOUNT_OFFLINE keep statuses; async message_failed handled` | A2 | 连续 2 次 504 丢失后恰发 2 次请求并置为 `failed (NETWORK_TIMEOUT)`；`SENDER_NOT_IN_GROUP`/`ACCOUNT_OFFLINE` 仅失败该条且账号/群状态不变；异步 SSE `message_failed (ACCOUNT_SUSPENDED / GROUP_WRITE_FORBIDDEN)` 正确联动账号终态与群不可写 |
+| 19 | `A2 + A3 + 2.3: enforces validation errors (400/422/409) and records JOIN_TIMEOUT when member_joined never arrives` | A2, A3, 2.3 | 建群校验 `400 VALIDATION_ERROR`、`422 ACCOUNT_NOT_ONLINE`；发消息校验 `409 ACCOUNT_NOT_IN_GROUP`、`409 ACCOUNT_UNAVAILABLE`；`member_joined` 永不到达时 Job 失败记 `{ step: 'join:acc-2', code: 'JOIN_TIMEOUT' }` |
+| 20 | `A5: coalesces pending trigger messages into next run, cancels run when agentEnabled turned off, and retries audit fail_twice_then_pass` | A5.1, A5.4, A5.10 | Run 进行期间到达的 2 条外部消息合并触发下一次 Run；审计失败 2 次第 3 次通过且不增步数；运行中关闭 `agentEnabled` 在当前步后终止为 `cancelled` |
+| 21 | `A5 + C1: wall_clock limit, NO_AVAILABLE_ACCOUNT, kick OWNER_LEFT/NO_PERMISSION/504 recovery, and C1 skips media in running agent group` | A5.2, A5.5, A2, C1 | 活跃耗时触达 `wall_clock` 终止；群无在线账号返回 `NO_AVAILABLE_ACCOUNT`（不计协议错误）；`kick_user` 正确返回 `OWNER_LEFT`、504 查成员列表确认 `kicked: true`；C1 清理过期媒体时跳过存在运行中 Agent Run 的群并在结束后正常清理 |
 
 ---
 

@@ -63,7 +63,7 @@ export interface AgentRunDto {
   steps?: AgentRunStepDto[];
 }
 
-function truncateUtf8Bytes(input: string, maxBytes: number): string {
+export function truncateUtf8Bytes(input: string, maxBytes: number): string {
   const buf = Buffer.from(input, 'utf8');
   if (buf.length <= maxBytes) return input;
   let sliced = buf.subarray(0, maxBytes).toString('utf8');
@@ -74,9 +74,152 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return sliced;
 }
 
-function truncateChars(input: string, maxChars: number): string {
+export function truncateChars(input: string, maxChars: number): string {
   if (input.length <= maxChars) return input;
   return input.slice(0, maxChars - 3) + '...';
+}
+
+export function capToolResultContent(contentJson: string, maxBytes = MAX_TOOL_RESULT_BYTES): string {
+  if (Buffer.byteLength(contentJson, 'utf8') <= maxBytes) {
+    return contentJson;
+  }
+  const truncatedPreview = truncateUtf8Bytes(contentJson, maxBytes - 100);
+  return JSON.stringify({ truncated: true, data: truncatedPreview });
+}
+
+export function parseAndValidateTurnResponse(
+  status: number,
+  rawText: string
+):
+  | { ok: false; reason: string }
+  | { ok: true; stopReason: 'end_turn'; text: string }
+  | {
+      ok: true;
+      stopReason: 'tool_use';
+      toolUse: { id: string; name: string; input: Record<string, unknown> };
+    } {
+  if (status < 200 || status >= 300) {
+    return { ok: false, reason: `Agent returned HTTP ${status}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, reason: 'Agent response body is not valid JSON' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'Agent response must be a JSON object' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const stopReason = obj.stop_reason;
+  const content = obj.content;
+
+  if (stopReason !== 'tool_use' && stopReason !== 'end_turn') {
+    return { ok: false, reason: 'Missing or invalid stop_reason' };
+  }
+  if (!Array.isArray(content) || content.length !== 1) {
+    return { ok: false, reason: 'content must be an array with exactly 1 block' };
+  }
+
+  const block = content[0] as Record<string, unknown> | null;
+  if (!block || typeof block !== 'object') {
+    return { ok: false, reason: 'content[0] must be an object' };
+  }
+
+  if (stopReason === 'end_turn') {
+    if (block.type !== 'text' || typeof block.text !== 'string') {
+      return { ok: false, reason: 'end_turn requires a single text block' };
+    }
+    return { ok: true, stopReason: 'end_turn', text: block.text };
+  }
+
+  // stop_reason === 'tool_use'
+  if (
+    block.type !== 'tool_use' ||
+    typeof block.id !== 'string' ||
+    !block.id ||
+    typeof block.name !== 'string' ||
+    !block.name ||
+    !block.input ||
+    typeof block.input !== 'object' ||
+    Array.isArray(block.input)
+  ) {
+    return { ok: false, reason: 'tool_use requires a single tool_use block with id, name, and object input' };
+  }
+
+  return {
+    ok: true,
+    stopReason: 'tool_use',
+    toolUse: {
+      id: block.id,
+      name: block.name,
+      input: block.input as Record<string, unknown>,
+    },
+  };
+}
+
+export function validateToolCall(
+  name: string,
+  input: Record<string, unknown>
+): { ok: true } | { ok: false; code: 'UNKNOWN_TOOL' | 'INVALID_INPUT'; message: string; hint: string } {
+  const def = AGENT_TOOLS.find((t) => t.name === name);
+  if (!def) {
+    return {
+      ok: false,
+      code: 'UNKNOWN_TOOL',
+      message: `Unknown tool "${name}"`,
+      hint: `Allowed tools: ${AGENT_TOOLS.map((t) => t.name).join(', ')}`,
+    };
+  }
+
+  const required = def.input_schema.required;
+  const props = def.input_schema.properties;
+  for (const key of required) {
+    if (!(key in input)) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: `Missing required parameter "${key}" for tool "${name}"`,
+        hint: `Required fields: ${required.join(', ')}`,
+      };
+    }
+  }
+
+  for (const [key, val] of Object.entries(input)) {
+    if (!(key in props)) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: `Unexpected parameter "${key}" for tool "${name}"`,
+        hint: `Allowed fields: ${Object.keys(props).join(', ')}`,
+      };
+    }
+    const expectedType = props[key].type;
+    if (expectedType === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: `Parameter "${key}" must be a positive finite number`,
+          hint: 'Provide a positive number.',
+        };
+      }
+    } else if (expectedType === 'string') {
+      if (typeof val !== 'string' || !val.trim()) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: `Parameter "${key}" must be a non-empty string`,
+          hint: 'Provide a non-empty string.',
+        };
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 function buildErrorToolResult(code: AgentErrorCode, message: string, hint?: string): string {
@@ -1139,139 +1282,12 @@ export class AgentRunner {
     }
   }
 
-  private parseAndValidateTurnResponse(
-    status: number,
-    rawText: string
-  ):
-    | { ok: false; reason: string }
-    | { ok: true; stopReason: 'end_turn'; text: string }
-    | {
-        ok: true;
-        stopReason: 'tool_use';
-        toolUse: { id: string; name: string; input: Record<string, unknown> };
-      } {
-    if (status < 200 || status >= 300) {
-      return { ok: false, reason: `Agent returned HTTP ${status}` };
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      return { ok: false, reason: 'Agent response body is not valid JSON' };
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, reason: 'Agent response must be a JSON object' };
-    }
-
-    const obj = parsed as Record<string, unknown>;
-    const stopReason = obj.stop_reason;
-    const content = obj.content;
-
-    if (stopReason !== 'tool_use' && stopReason !== 'end_turn') {
-      return { ok: false, reason: 'Missing or invalid stop_reason' };
-    }
-    if (!Array.isArray(content) || content.length !== 1) {
-      return { ok: false, reason: 'content must be an array with exactly 1 block' };
-    }
-
-    const block = content[0] as Record<string, unknown> | null;
-    if (!block || typeof block !== 'object') {
-      return { ok: false, reason: 'content[0] must be an object' };
-    }
-
-    if (stopReason === 'end_turn') {
-      if (block.type !== 'text' || typeof block.text !== 'string') {
-        return { ok: false, reason: 'end_turn requires a single text block' };
-      }
-      return { ok: true, stopReason: 'end_turn', text: block.text };
-    }
-
-    // stop_reason === 'tool_use'
-    if (
-      block.type !== 'tool_use' ||
-      typeof block.id !== 'string' ||
-      !block.id ||
-      typeof block.name !== 'string' ||
-      !block.name ||
-      !block.input ||
-      typeof block.input !== 'object' ||
-      Array.isArray(block.input)
-    ) {
-      return { ok: false, reason: 'tool_use requires a single tool_use block with id, name, and object input' };
-    }
-
-    return {
-      ok: true,
-      stopReason: 'tool_use',
-      toolUse: {
-        id: block.id,
-        name: block.name,
-        input: block.input as Record<string, unknown>,
-      },
-    };
+  private parseAndValidateTurnResponse(status: number, rawText: string) {
+    return parseAndValidateTurnResponse(status, rawText);
   }
 
-  private validateToolCall(
-    name: string,
-    input: Record<string, unknown>
-  ): { ok: true } | { ok: false; code: 'UNKNOWN_TOOL' | 'INVALID_INPUT'; message: string; hint: string } {
-    const def = AGENT_TOOLS.find((t) => t.name === name);
-    if (!def) {
-      return {
-        ok: false,
-        code: 'UNKNOWN_TOOL',
-        message: `Unknown tool "${name}"`,
-        hint: `Allowed tools: ${AGENT_TOOLS.map((t) => t.name).join(', ')}`,
-      };
-    }
-
-    const required = def.input_schema.required;
-    const props = def.input_schema.properties;
-    for (const key of required) {
-      if (!(key in input)) {
-        return {
-          ok: false,
-          code: 'INVALID_INPUT',
-          message: `Missing required parameter "${key}" for tool "${name}"`,
-          hint: `Required fields: ${required.join(', ')}`,
-        };
-      }
-    }
-
-    for (const [key, val] of Object.entries(input)) {
-      if (!(key in props)) {
-        return {
-          ok: false,
-          code: 'INVALID_INPUT',
-          message: `Unexpected parameter "${key}" for tool "${name}"`,
-          hint: `Allowed fields: ${Object.keys(props).join(', ')}`,
-        };
-      }
-      const expectedType = props[key].type;
-      if (expectedType === 'number') {
-        if (typeof val !== 'number' || !Number.isFinite(val)) {
-          return {
-            ok: false,
-            code: 'INVALID_INPUT',
-            message: `Parameter "${key}" must be a finite number`,
-            hint: 'Provide a positive number.',
-          };
-        }
-      } else if (expectedType === 'string') {
-        if (typeof val !== 'string' || !val.trim()) {
-          return {
-            ok: false,
-            code: 'INVALID_INPUT',
-            message: `Parameter "${key}" must be a non-empty string`,
-            hint: 'Provide a non-empty string.',
-          };
-        }
-      }
-    }
-
-    return { ok: true };
+  private validateToolCall(name: string, input: Record<string, unknown>) {
+    return validateToolCall(name, input);
   }
 
   private async recordProtocolErrorStep(params: {
@@ -1885,10 +1901,6 @@ export class AgentRunner {
   }
 
   private capToolResultContent(contentJson: string): string {
-    if (Buffer.byteLength(contentJson, 'utf8') <= MAX_TOOL_RESULT_BYTES) {
-      return contentJson;
-    }
-    const truncatedPreview = truncateUtf8Bytes(contentJson, MAX_TOOL_RESULT_BYTES - 100);
-    return JSON.stringify({ truncated: true, data: truncatedPreview });
+    return capToolResultContent(contentJson);
   }
 }

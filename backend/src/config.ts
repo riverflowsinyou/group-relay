@@ -9,6 +9,7 @@ export interface AppConfig {
   agentTurnTimeoutMs: number;
   agentAuditTimeoutMs: number;
   agentWallClockMs: number;
+  groupJoinTimeoutMs: number;
   mediaDir: string;
   mediaRetentionDays: number;
   dataDir: string;
@@ -26,6 +27,7 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
     agentTurnTimeoutMs: Number(process.env.AGENT_TURN_TIMEOUT_MS || 12000),
     agentAuditTimeoutMs: Number(process.env.AGENT_AUDIT_TIMEOUT_MS || 4000),
     agentWallClockMs: Number(process.env.AGENT_WALL_CLOCK_MS || 60000),
+    groupJoinTimeoutMs: Number(process.env.GROUP_JOIN_TIMEOUT_MS || 10000),
     mediaDir: path.resolve(process.env.MEDIA_DIR || path.join(process.cwd(), 'media')),
     mediaRetentionDays: Number(process.env.MEDIA_RETENTION_DAYS || 30),
     dataDir: path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data')),

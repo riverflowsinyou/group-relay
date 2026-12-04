@@ -38,7 +38,8 @@ export class GroupService {
   constructor(
     private readonly pool: pg.Pool,
     private readonly gateway: GatewayClient,
-    private readonly sseConsumer: GatewaySseConsumer
+    private readonly sseConsumer: GatewaySseConsumer,
+    private readonly joinTimeoutMs = 10000
   ) {}
 
   /**
@@ -407,11 +408,17 @@ export class GroupService {
 
         while (true) {
           // Prepare waiter BEFORE calling join so we never miss a fast member_joined SSE!
-          const joinPromise = this.waitForMemberJoined(groupId!, gatewayGroupId, accId, platformUserId, 10000);
+          const waiter = this.waitForMemberJoined(
+            groupId!,
+            gatewayGroupId,
+            accId,
+            platformUserId,
+            this.joinTimeoutMs
+          );
           try {
             await this.gateway.joinGroup(gatewayGroupId, accId, inviteLink);
-            // 202 accepted -> wait up to 10s for member_joined
-            const joined = await joinPromise;
+            // 202 accepted -> wait up to joinTimeoutMs (default 10s) for member_joined
+            const joined = await waiter.promise;
             if (joined) {
               joinedAccounts.add(accId);
             } else {
@@ -419,8 +426,8 @@ export class GroupService {
             }
             break;
           } catch (err) {
-            // Cancel waiter cleanly by letting it resolve false in background if needed
-            void joinPromise.catch(() => {});
+            // Immediately cancel waiter timers & listener on sync error/retry
+            waiter.cancel();
 
             if (err instanceof GatewayHttpError) {
               if (err.code === 'ALREADY_MEMBER') {
@@ -506,8 +513,10 @@ export class GroupService {
     accountId: string,
     platformUserId: string,
     timeoutMs: number
-  ): Promise<boolean> {
-    return new Promise((resolve) => {
+  ): { promise: Promise<boolean>; cancel: () => void } {
+    let doneFn: (ok: boolean) => void = () => {};
+
+    const promise = new Promise<boolean>((resolve) => {
       let settled = false;
       let pollTimer: NodeJS.Timeout | null = null;
       let timeoutTimer: NodeJS.Timeout | null = null;
@@ -520,6 +529,7 @@ export class GroupService {
         if (timeoutTimer) clearTimeout(timeoutTimer);
         resolve(ok);
       };
+      doneFn = done;
 
       const unsub = this.sseConsumer.onMemberEvent((evt) => {
         if (
@@ -550,6 +560,11 @@ export class GroupService {
         done(false);
       }, timeoutMs);
     });
+
+    return {
+      promise,
+      cancel: () => doneFn(false),
+    };
   }
 
   /**

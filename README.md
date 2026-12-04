@@ -5,7 +5,7 @@
 ### 工程文档索引
 - **[系统架构设计与高并发一致性细节](docs/architecture.md)**：系统拓扑图、PostgreSQL 21 张核心表与部分唯一/热点索引设计、6 项进程崩溃恢复不变量（Write-Ahead 出站、终态单事务原子副作用、Agent 租约与断点续跑、SSE 双写死信自愈等）及千万级高并发演进方案。
 - **[业务规则、状态机流转与接口协议说明](docs/business-flows.md)**：RBAC 与双 Token 重用熔断序列图、服务账号 6 状态机、出站消息投递状态机、建群/`leave-all` 异步任务、Agent 工具循环与审计规则、定时序列变量溯源与选号策略。
-- **[日志监控、链路追踪与全量测试用例说明](docs/observability-and-testing.md)**：`x-request-id` 追踪、WS 实时风险告警、网关死信队列（DLQ）、跨服务调用链瀑布台、Prometheus/OTel 生产指标建议，以及全部 **36 项测试用例清单**（后端 16 项 + 场景验证台 15 项 + Playwright E2E 5 项）。
+- **[日志监控、链路追踪与全量测试用例说明](docs/observability-and-testing.md)**：`x-request-id` 追踪、WS 实时风险告警、网关死信队列（DLQ）、跨服务调用链瀑布台、Prometheus/OTel 生产指标建议，以及全部 **53 项测试用例清单**（后端纯单元 12 项 + 集成与全异常场景 21 项 + 场景验证台 15 项 + Playwright E2E 5 项）。
 
 ---
 
@@ -135,8 +135,10 @@ AGENT_URL=http://127.0.0.1:4003 npm run dev:backend
 ```bash
 npm run test:backend
 ```
-包含 3 个测试套件共 **16 项集成测试**（逐条说明见 [docs/observability-and-testing.md](docs/observability-and-testing.md)）：
+包含 5 个测试套件共 **33 项测试**（12 项纯单元测试 + 21 项集成/全异常场景测试，逐条说明见 [docs/observability-and-testing.md](docs/observability-and-testing.md)）：
+- `backend/tests/unit.test.ts`（12 项纯单元测试）：无 DB 依赖毫秒级验证 6×6 账号状态全矩阵（36 格）、Agent 4 工具 Schema 与全部非法/围栏/双块 JSON 响应、工具入参边界校验、2KB/200 字/8KB 截断、序列占位符预检与 `varSources`、密码哈希与统一错误中间件。
 - `backend/tests/platform.integration.test.ts`（10 项）：覆盖 A0、A1、A2、A3、A4、A5、B1、B2、B3、B4、S1–S8 与 C1。
+- `backend/tests/abnormal-scenarios.integration.test.ts`（5 项全异常场景）：覆盖限流中手动离线不自动恢复、SSE/发送错误终态与排队序列步跳过及重复终态幂等、双重 504 单次重发失败、`SENDER_NOT_IN_GROUP`/`ACCOUNT_OFFLINE`、异步 `message_failed`、`JOIN_TIMEOUT` 与 400/422/409 参数校验、Agent 并发待处理合并与 `agentEnabled` 关闭取消、审计 `fail_twice_then_pass`、`wall_clock` 超时、`NO_AVAILABLE_ACCOUNT`、`kick_user` `OWNER_LEFT`/504 恢复、C1 运行中 Agent 保护不删媒体。
 - `backend/tests/restart.integration.test.ts`（3 项）：覆盖进程停机事件补拉、Agent 运行中重启以原 `runId` 恢复不重发、建群 Job 重启续跑、SSE 乱序推送、序列重启单步重排与 `GROUP_WRITE_FORBIDDEN` 联动终止。
 - `backend/tests/edge-cases.integration.test.ts`（3 项）：覆盖 `504` + `by-client-id` `503` 恢复、Agent `DUPLICATE_TOOL_USE_ID` / `INVALID_INPUT` / `huge_limit` / `autoKickEnabled=true` / `infinite_loop` / `TURN_TIMEOUT`、序列 `rate_limited` 顺延与缺号跳过。
 
@@ -182,7 +184,7 @@ group-relay/
 │   │   ├── agent/                # Agent 运行器（PG 单活锁、租约心跳、待处理合并、审计重试、幂等、重启恢复）
 │   │   ├── sequences/            # 序列预检、变量继承溯源、并发互斥、延迟排期与重启单步重排
 │   │   └── ws/                   # WS 认证握手、全局单调 seq 推送与 sinceSeq 断线补发
-│   └── tests/                    # 16 项真实 PG 集成测试
+│   └── tests/                    # 33 项单元测试与真实 PG 集成/异常测试
 └── frontend/
     ├── src/                      # React 18 控制台（5 个核心页面 + 单飞 401 续期 + WS 断线补齐）
     └── e2e/                      # 5 项 Playwright E2E 测试

@@ -100,7 +100,7 @@ export async function createBackendRuntime(
     wsHub,
     config.dataDir
   );
-  const groupService = new GroupService(pool, gatewayClient, sseConsumer);
+  const groupService = new GroupService(pool, gatewayClient, sseConsumer, config.groupJoinTimeoutMs);
   const sequenceService = new SequenceService(pool, messageService, accountService, wsHub);
   const agentRunner = new AgentRunner(
     pool,
@@ -453,7 +453,10 @@ export async function createBackendRuntime(
     });
   };
 
+  let runtimeStopped = false;
   const stop = async (): Promise<void> => {
+    if (runtimeStopped) return;
+    runtimeStopped = true;
     await agentRunner.stop();
     sequenceService.stop();
     sseConsumer.stop();
